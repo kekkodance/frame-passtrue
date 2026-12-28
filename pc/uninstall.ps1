@@ -10,6 +10,8 @@ $ErrorActionPreference = "Stop"
 function Find-SteamVR {
     param([string]$Explicit)
     if ($Explicit) { return $Explicit }
+    $saved = Join-Path $env:LOCALAPPDATA "frame-passtrue\steamvr-path.txt"
+    if (Test-Path -LiteralPath $saved) { return (Get-Content -LiteralPath $saved -Raw).Trim() }
     $candidates = @(
         "C:\Program Files (x86)\Steam\steamapps\common\SteamVR",
         "C:\Program Files\Steam\steamapps\common\SteamVR"

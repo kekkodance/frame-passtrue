@@ -3,13 +3,13 @@
 # any Valve files on disk. Survives SteamVR updates automatically.
 param(
     [string]$SteamVRPath = "",
-    [switch]$ForceStopSteamVR
+    [switch]$ForceStopSteamVR,
+    [string]$PackageDir = $PSScriptRoot
 )
 
 $ErrorActionPreference = "Stop"
 
-$PcDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$SrcDll = Join-Path $PcDir "dist\d3d11.dll"
+$SrcDll = Join-Path $PackageDir "dist\d3d11.dll"
 
 function Find-SteamVR {
     param([string]$Explicit)
@@ -64,7 +64,7 @@ if (-not (Test-OwnedProxyDll $SrcDll)) {
     throw "Source DLL failed frame-passtrue ownership verification: $SrcDll"
 }
 
-$SteamVR = Find-SteamVR -Explicit $SteamVRPath
+$SteamVR = (Resolve-Path -LiteralPath (Find-SteamVR -Explicit $SteamVRPath)).ProviderPath
 Write-Host "[frame-passtrue] SteamVR: $SteamVR" -ForegroundColor Cyan
 
 $Targets = @(
@@ -94,18 +94,22 @@ if ($vrProcs) {
     }
 }
 
-foreach ($t in $Targets) {
-    Copy-Item -Path $SrcDll -Destination $t -Force
-    Write-Host "[frame-passtrue] Installed $t" -ForegroundColor Green
-}
-
 $StateDir = Join-Path $env:LOCALAPPDATA "frame-passtrue"
 New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+foreach ($scriptName in 'uninstall.ps1','status.ps1','toggle.ps1') {
+    Copy-Item -LiteralPath (Join-Path $PackageDir $scriptName) -Destination $StateDir -Force
+}
+Set-Content -LiteralPath "$StateDir\steamvr-path.txt" -Value $SteamVR -Encoding UTF8
 $CfgPath = Join-Path $StateDir "config.ini"
 if (-not (Test-Path $CfgPath)) {
     Set-Content -Path $CfgPath -Value "enabled=1" -Encoding ASCII
 }
 
+foreach ($t in $Targets) {
+    Copy-Item -LiteralPath $SrcDll -Destination $t -Force
+    Write-Host "[frame-passtrue] Installed $t" -ForegroundColor Green
+}
+
 $vi = (Get-Item $Targets[0]).VersionInfo
 Write-Host "[frame-passtrue] Verified DLL Properties: $($vi.ProductName) v$($vi.FileVersion) - $($vi.FileDescription)" -ForegroundColor Green
-Write-Host "[frame-passtrue] Zero Valve files modified. Run pc\status.ps1 after launching SteamVR." -ForegroundColor Cyan
+Write-Host "[frame-passtrue] Status, toggle and uninstall scripts saved in $StateDir." -ForegroundColor Cyan

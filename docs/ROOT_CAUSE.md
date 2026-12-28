@@ -60,7 +60,7 @@ Over the entire RGB cube $(R, G, B) \in [0, 1]^3$ and all $Y \in [0, 1]$:
 
 The earlier repair chose the lowest `M` among eight probes and copied its UV onto the edge. Since `M` tracks `R-B`, this favors blue and cyan. The search radius stays fixed in video pixels as the taskbar shrinks, so a probe can land on an icon several pixels away. Outer probes now contribute only a boolean. The color comes entirely from the local footprint.
 
-Compression also pushes some opaque pixels outside the source gamut. In a Main10 NVENC QP 30 regression scene a red icon reached `M = 0.618`; the previous `0.59` cutoff punched holes in it. The higher decode threshold and near-zero luma requirement for weak transitions address both observed failure modes. See the [pixel suite](TESTING.md#pixel-regressions) for coverage and limits.
+Compression also pushes some opaque pixels outside the source gamut. In a Main10 NVENC QP 30 regression scene a red icon reached `M = 0.618`; the previous `0.59` cutoff punched holes in it. The higher decode threshold and near-zero luma requirement for weak transitions address both observed failure modes. The [pixel tests](../frame/tests/test_pixels.py) measure added color error against the decoded video, which can still contain ordinary 4:2:0 blur and compression artifacts.
 
 ## 3. End-to-End Signaling & Fail-Open Pipeline
 

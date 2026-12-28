@@ -30,13 +30,11 @@ SteamVR will restart on the headset. You don't need `sudo` or any build tools.
 
 ### Windows PC
 
-Close **SteamVR**, download [frame-passtrue-windows.zip](https://github.com/kekkodance/frame-passtrue/releases/latest/download/frame-passtrue-windows.zip) and extract it. Open **PowerShell** in the extracted folder, and type in:
+Close **SteamVR**, open **PowerShell** on your PC, and type in:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
+irm https://raw.githubusercontent.com/kekkodance/frame-passtrue/main/install.ps1 | iex
 ```
-
-Keep the extracted folder for later. If SteamVR is in a custom library, you can pass `-SteamVRPath "D:\SteamLibrary\steamapps\common\SteamVR"` to the install, status and uninstall scripts.
 
 Then in the headset, connect to your PC through **Steam Link**, enable **passthrough** and open your desktop.
 
@@ -55,10 +53,10 @@ More details on the [original issue and how the color conversion works](docs/ROO
 
 ## Uninstall
 
-Close **SteamVR** on your PC, open **PowerShell** in the folder you extracted earlier, and type in:
+Close **SteamVR**, open **PowerShell** on your PC, and type in:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\frame-passtrue\uninstall.ps1"
 ```
 
 Then open **Konsole** on your Steam Frame, and type in:
@@ -82,9 +80,10 @@ make -C frame
 
 # Run pixel regression tests with Python 3 (add -Nvenc on NVIDIA GPUs):
 .\pc\test-pixels.ps1 -Setup
-```
 
-See [testing and troubleshooting](docs/TESTING.md) and [building a release](docs/RELEASING.md).
+# Package both builds in release/:
+python tools/package.py
+```
 
 ## License
 
