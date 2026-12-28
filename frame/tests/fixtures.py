@@ -20,6 +20,11 @@ OpDecorate %size Binding 5
 OpDecorate %key Binding 6
 OpDecorate %other Binding 9
 OpDecorate %sam Binding 25
+OpDecorate %tex DescriptorSet 0
+OpDecorate %size DescriptorSet 0
+OpDecorate %key DescriptorSet 0
+OpDecorate %other DescriptorSet 0
+OpDecorate %sam DescriptorSet 0
 %void = OpTypeVoid
 %fn = OpTypeFunction %void
 %bool = OpTypeBool
@@ -101,17 +106,32 @@ OpBranch %end{n}
 """
 
 
+def discard_if(condition, label):
+    return f"""
+OpSelectionMerge %continue{label} None
+OpBranchConditional {condition} %discard{label} %continue{label}
+%discard{label} = OpLabel
+OpKill
+%continue{label} = OpLabel
+"""
+
+
 if __name__ == "__main__":
     out = Path(sys.argv[1])
     out.mkdir()
     for name, body in {
         "distort_ps_achromatic_se2_ck": site(0) + site(1),
-        "distort_ps_achromatic_se2_ck_dr": site(0) + "OpNop\n" + site(1),
-        "fsharp_vr_se2_ck_ps": site(0, sharp=True),
+        "distort_ps_achromatic_se2_ck_dr": site(0) + """
+%alpha = OpCompositeExtract %f %result0 3
+%empty = OpFOrdEqual %bool %alpha %zero
+""" + discard_if("%empty", 0) + site(1),
+        "fsharp_vr_se2_ck_ps": "".join(
+            site(i, sharp=True) + (discard_if(f"%result{i}", i) if i in (0, 8, 16) else "")
+            for i in range(17)),
         "distort_ps_achromatic_se2": "",
     }.items():
         path = out / (name + ".spv")
         code = HEADER + body + "OpReturn\nOpFunctionEnd\n"
         subprocess.run(["spirv-as", "--target-env", "spv1.0", "-o", path],
                        input=code.encode("ascii"), check=True)
-        subprocess.run(["spirv-val", path], check=True)
+        subprocess.run(["spirv-val", "--target-env", "vulkan1.3", path], check=True)

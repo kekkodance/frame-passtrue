@@ -45,7 +45,7 @@ try {
     if ($LASTEXITCODE) { throw "Frame patch tests failed" }
     if ($SpirvVal) {
         foreach ($file in Get-ChildItem "$tmp\*.spv") {
-            & $SpirvVal $file.FullName
+            & $SpirvVal --target-env vulkan1.3 $file.FullName
             if ($LASTEXITCODE) { throw "spirv-val failed: $file" }
             Write-Output "[spirv-val] $($file.Name) OK"
         }

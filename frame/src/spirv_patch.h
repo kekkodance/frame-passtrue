@@ -30,7 +30,7 @@ typedef enum {
  *   - If magic block is absent (stock PC or Key Content MR game): jumps into
  *     Valve's 100% unmodified stock chroma-key blocks.
  *   - If magic block is present (frame-passtrue PC active): decodes out-of-gamut
- *     YUV passthrough (V - 1.1785*U > 0.72) with fringe-free opaque-only 4:2:0
+ *     YUV passthrough (V - 1.1785*U > 0.70) with opaque-only 4:2:0
  *     edge reconstruction and zero desaturation/despill on any RGB color.
  *
  * On any non-match, structural mismatch, or validation error, returns

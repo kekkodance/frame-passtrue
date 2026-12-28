@@ -19,7 +19,7 @@ typedef HRESULT (WINAPI *PFN_D3DCompile)(
  * Alpha signaling protocol between vrcompositor.exe and driver_vrlink.dll:
  *   - Stock mode (passthrough OFF OR Key Content MR game where g_bProtectContent == 0):
  *       vrcompositor outputs o0.w = 1.0 (exact Valve behavior).
- *       driver_vrlink sees alpha > 0.75 -> runs 100% stock YUV encoding, emits NO magic block.
+ *       driver_vrlink sees alpha > 0.75 -> uses the stock color path, emits NO magic block.
  *   - OOG-YUV mode (passthrough ON AND g_bProtectContent > 0):
  *       vrcompositor outputs untouched full-gamut RGB (zero desaturation!) and o0.w = saturate(a) * 0.5
  *       (range [0.0, 0.5] where 0.0 = passthrough, 0.5 = 100% opaque).
@@ -211,9 +211,18 @@ static const char *kHlslCopyViewCas =
 "    if (!skipCas) {\n"
 "        float mn = min(cC.g, min(min(cE.g, cW.g), min(cS.g, cN.g)));\n"
 "        float mx = max(cC.g, max(max(cE.g, cW.g), max(cS.g, cN.g)));\n"
-"        float amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 0.0001)));\n"
+"        /* CAS fast math: exact sqrt/division changes the sharpening strength. */\n"
+"        float invMax = asfloat(0x7ef07ebbu - asuint(mx));\n"
+"        float contrast = saturate(min(mn, 1.0 - mx) * invMax);\n"
+"        float amp = asfloat((asuint(contrast) >> 1) + 0x1fbc4639u);\n"
 "        float wt = amp * g_CasSharp;\n"
-"        outRgb = saturate((cC.rgb + (cE.rgb + cW.rgb + cS.rgb + cN.rgb) * wt) / (1.0 + 4.0 * wt));\n"
+"        float denom = 1.0 + 4.0 * wt;\n"
+"        float inv = asfloat(0x7ef19fffu - asuint(denom));\n"
+"        inv *= 2.0 - inv * denom;\n"
+"        float3 neighbors = mad(cN.rgb, wt, cW.rgb * wt);\n"
+"        neighbors = mad(cE.rgb, wt, neighbors);\n"
+"        neighbors = mad(cS.rgb, wt, neighbors);\n"
+"        outRgb = saturate((cC.rgb + neighbors) * inv);\n"
 "    }\n"
 "    outRgb *= g_nonFovealColor.rgb;\n"
 "    return float4(LinearToSrgb(outRgb), cC.a);\n"
@@ -233,6 +242,7 @@ static const char *kHlslEncodeChroma =
 "    int4   g_vViewRects[4];\n"
 "};\n"
 "static const float kTaps[8] = { -9.0, -16.0, 32.0, 122.0, 122.0, 32.0, -16.0, -9.0 };\n"
+"static const float kNorm = 1.0 / (258.0 * 258.0);\n"
 "float4 main(float4 pos : SV_Position) : SV_TARGET {\n"
 "    int2 cp = int2(pos.xy);\n"
 "    int2 lp = cp << 1;\n"
@@ -284,13 +294,13 @@ static const char *kHlslEncodeChroma =
 "            acc += kTaps[dy] * row;\n"
 "        }\n"
 "        /* Clamp to [0,1]^3 so 8-tap negative lobes can never push valid RGB outside gamut */\n"
-"        float3 rgb = saturate(acc * (1.0 / 65536.0));\n"
+"        float3 rgb = saturate(acc * kNorm);\n"
 "        float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));\n"
 "        float u = saturate((rgb.b - y) * 0.538909 + 0.500489);\n"
 "        float v = saturate((rgb.r - y) * 0.635001 + 0.500489);\n"
 "        return float4(u, v, 0.0, 1.0);\n"
 "    }\n"
-"    /* Stock mode: bit-equivalent Valve 8-tap chroma filter */\n"
+"    /* Stock mode: normalized 8-tap chroma filter */\n"
 "    float3 acc = float3(0.0, 0.0, 0.0);\n"
 "    [loop] for (int dy = 0; dy < 8; dy++) {\n"
 "        float3 row = float3(0.0, 0.0, 0.0);\n"
@@ -301,7 +311,7 @@ static const char *kHlslEncodeChroma =
 "        }\n"
 "        acc += kTaps[dy] * row;\n"
 "    }\n"
-"    float3 rgb = acc * (1.0 / 65536.0);\n"
+"    float3 rgb = acc * kNorm;\n"
 "    float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));\n"
 "    float u = saturate((rgb.b - y) * 0.538909 + 0.500489);\n"
 "    float v = saturate((rgb.r - y) * 0.635001 + 0.500489);\n"
@@ -391,7 +401,7 @@ static const char *kHlslEncodeLegacyChroma =
 "    int4   g_vViewRects[4];\n"
 "};\n"
 "float BSplineWeight(float d) {\n"
-"    if (d < 2.0) { float h = d * 0.5; return (1.5 * h * h * h - 3.0 * h * h + 4.0) * (1.0 / 6.0); }\n"
+"    if (d < 2.0) { float h = d * 0.5; return (4.0 + (1.5 * h - 3.0) * (d * h)) / 6.0; }\n"
 "    if (d < 4.0) { float t = 2.0 - d * 0.5; return (t * t * t) * (1.0 / 6.0); }\n"
 "    return 0.0;\n"
 "}\n"
@@ -452,6 +462,13 @@ static const char *kHlslEncodeLegacyY =
 "    if (px.a <= 0.75) {\n"
 "        if (lp.x >= int(w) - 16 && lp.y < 16) return float4(0.5, 0.0, 0.0, 1.0);\n"
 "        if (px.a < 0.25) return float4(0.0, 0.0, 0.0, 1.0);\n"
+"        /* Legacy Y has no chroma texture. Mirror its 2x2 opacity decision. */\n"
+"        int2 right = int2(lp.x ^ 1, lp.y);\n"
+"        int2 below = int2(lp.x, lp.y ^ 1);\n"
+"        float sum = px.a + RGBAtlas.Load(int3(right,0)).a\n"
+"                   + RGBAtlas.Load(int3(below,0)).a\n"
+"                   + RGBAtlas.Load(int3(right.x,below.y,0)).a;\n"
+"        if (sum < 1.0) return float4(0.0, 0.0, 0.0, 1.0);\n"
 "    }\n"
 "    float y = saturate(dot(px.rgb, float3(0.2126, 0.7152, 0.0722)));\n"
 "    return float4(y, 0.0, 0.0, 1.0);\n"
@@ -564,4 +581,40 @@ int pt_get_patched_shader_dxbc(
     }
     ReleaseSRWLockExclusive(&g_cache_lock);
     return ok;
+}
+
+int pt_prepare_shader_set(const wchar_t *root, char *reason, size_t reason_size) {
+    /* Check every on-disk input first, even those used by the other process.
+     * A partial SteamVR update must not leave the compositor signaling alone. */
+    for (int i = 1; i <= PT_PC_SHADER_ENCODE_LEGACY_Y; ++i) {
+        pt_pc_shader_id_t id = (pt_pc_shader_id_t)i;
+        pt_proc_role_t role = i < PT_PC_SHADER_COPY_VIEW ? PT_PROC_VRCOMPOSITOR : PT_PROC_VRSERVER;
+        wchar_t path[1024];
+        const char *name = pt_pc_shader_name(id);
+        FILE *file = NULL;
+        if (_snwprintf_s(path, 1024, _TRUNCATE, L"%ls%ls\\resources\\shaders\\d3d11\\%hs.fxo",
+                         root, role == PT_PROC_VRSERVER ? L"\\drivers\\vrlink" : L"", name) < 0 ||
+            _wfopen_s(&file, path, L"rb") != 0) {
+            snprintf(reason, reason_size, "missing shader: %s", name);
+            return 0;
+        }
+        long length = fseek(file, 0, SEEK_END) == 0 ? ftell(file) : 0;
+        rewind(file);
+        uint8_t *bytes = length > 0 && length <= 16 * 1024 * 1024 ? malloc((size_t)length) : NULL;
+        pt_pc_shader_id_t detected = PT_PC_SHADER_NONE;
+        int valid = bytes && fread(bytes, 1, (size_t)length, file) == (size_t)length &&
+                    pt_verify_dxbc_shader(role, bytes, (size_t)length, &detected, NULL, 0) == PT_VERIFY_MATCH &&
+                    detected == id;
+        free(bytes);
+        fclose(file);
+        if (!valid) {
+            snprintf(reason, reason_size, "incompatible shader: %s", name);
+            return 0;
+        }
+    }
+    for (int i = 1; i <= PT_PC_SHADER_ENCODE_LEGACY_Y; ++i) {
+        if (!pt_get_patched_shader_dxbc((pt_pc_shader_id_t)i, NULL, NULL, reason, reason_size))
+            return 0;
+    }
+    return 1;
 }

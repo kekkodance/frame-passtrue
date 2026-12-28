@@ -1,63 +1,26 @@
-# frame-passtrue Windows PC status checker
-param([string]$SteamVRPath = "")
-
-$ErrorActionPreference = "Stop"
-
-function Find-SteamVR {
-    param([string]$Explicit)
-    if ($Explicit) { return $Explicit }
-    $saved = Join-Path $env:LOCALAPPDATA "frame-passtrue\steamvr-path.txt"
-    if (Test-Path -LiteralPath $saved) { return (Get-Content -LiteralPath $saved -Raw).Trim() }
-    $candidates = @(
-        "C:\Program Files (x86)\Steam\steamapps\common\SteamVR",
-        "C:\Program Files\Steam\steamapps\common\SteamVR"
-    )
-    try {
-        $steamReg = (Get-ItemProperty "HKCU:\Software\Valve\Steam" -ErrorAction SilentlyContinue).SteamPath
-        if ($steamReg) {
-            $steamReg = $steamReg -replace '/', '\'
-            $candidates = @((Join-Path $steamReg "steamapps\common\SteamVR")) + $candidates
-        }
-    } catch {}
-    foreach ($c in ($candidates | Select-Object -Unique)) {
-        if (Test-Path (Join-Path $c "bin\win64\vrcompositor.exe")) { return $c }
-    }
-    return $null
+param([string]$SteamVRPath = '')
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\common.ps1"
+$steamVR = Find-SteamVR $SteamVRPath -Installed
+Write-Host "SteamVR: $steamVR"
+foreach ($path in (Get-ProxyPaths $steamVR)) {
+    if (Test-OwnedProxyDll $path) {
+        $bytes = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path))
+        $build = [regex]::Match($bytes, 'frame-passtrue-d3d11-proxy:([a-zA-Z0-9.+-]+)').Groups[1].Value
+        Write-Host "${path}: installed ($build)"
+    } elseif (Test-Path -LiteralPath $path) { Write-Warning "Unrelated DLL: $path" }
+    else { Write-Host "${path}: not installed" }
 }
-
-Write-Host "=== frame-passtrue (Windows PC D3D11 Shader Proxy) ===" -ForegroundColor Cyan
-$SteamVR = Find-SteamVR -Explicit $SteamVRPath
-Write-Host "SteamVR path  : $(if ($SteamVR) { $SteamVR } else { 'NOT FOUND' })"
-
-if ($SteamVR) {
-    foreach ($rel in @("bin\win64\d3d11.dll", "drivers\vrlink\bin\win64\d3d11.dll")) {
-        $p = Join-Path $SteamVR $rel
-        if (Test-Path $p) {
-            $vi = (Get-Item $p).VersionInfo
-            $owned = ($vi.ProductName -eq "frame-passtrue")
-            $tag = if ($owned) { "INSTALLED ($($vi.ProductName) v$($vi.FileVersion))" } else { "FOREIGN DLL ($($vi.ProductName))" }
-            Write-Host ("{0,-38}: {1}" -f $rel, $tag) -ForegroundColor $(if ($owned) { "Green" } else { "Yellow" })
-        } else {
-            Write-Host ("{0,-38}: NOT INSTALLED" -f $rel)
-        }
+$stateDir = Join-Path $env:LOCALAPPDATA 'frame-passtrue'
+if (Test-Path -LiteralPath "$stateDir\config.ini") { Get-Content -LiteralPath "$stateDir\config.ini" }
+foreach ($role in 'vrcompositor','vrserver') {
+    $file = "$stateDir\$role.state"
+    if (!(Test-Path -LiteralPath $file)) { Write-Host "${role}: no runtime state"; continue }
+    $lines = Get-Content -LiteralPath $file
+    $live = Get-Process -Name $role -ErrorAction SilentlyContinue | Where-Object {
+        $lines -contains "pid=$($_.Id)" -and $_.StartTime -le (Get-Item -LiteralPath $file).LastWriteTime
     }
-}
-
-$StateDir = Join-Path $env:LOCALAPPDATA "frame-passtrue"
-$CfgPath = Join-Path $StateDir "config.ini"
-if (Test-Path $CfgPath) {
-    Write-Host "Config        : $((Get-Content $CfgPath -Raw).Trim()) ($CfgPath)"
-} else {
-    Write-Host "Config        : default (enabled=1)"
-}
-
-foreach ($sf in @("vrcompositor.state", "vrserver.state")) {
-    $sp = Join-Path $StateDir $sf
-    Write-Host ""
-    if (Test-Path $sp) {
-        Write-Host "--- $sf ---" -ForegroundColor Cyan
-        Get-Content $sp | ForEach-Object { Write-Host "  $_" }
-    } else {
-        Write-Host "--- $sf : none yet ---"
-    }
+    if (!$live) { Write-Warning "${role}: stale state from an earlier session"; continue }
+    Write-Host "--- $role ---"
+    $lines
 }

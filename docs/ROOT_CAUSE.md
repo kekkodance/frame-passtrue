@@ -16,7 +16,7 @@ When Steam Link VR streams from a Windows PC to Valve Steam Frame with passthrou
    - Transparent passthrough pixels (`a == 0`) are filled with `#00FF00` and alpha is discarded (`o0.w = 1.0`).
 3. **Host YUV Encoding (`driver_vrlink.dll`):**
    - `genforencode_ps_copy_view[_cas].fxo` copies the swapchain views into a `1344×5376` (`4 × 1344×1344` stacked) `DXGI_FORMAT_R16G16B16A16_FLOAT` `RGBAtlas` (overwriting `o0.w = 1.0`).
-   - `encode_rgb_to_yuv_ps_chroma.fxo` runs an 8×8 separable chroma filter (`[-9, -16, 32, 122, 122, 32, -16, -9] / 256`) into `Chroma` (`P010` 10-bit 4:2:0).
+   - `encode_rgb_to_yuv_ps_chroma.fxo` runs an 8×8 separable chroma filter (`[-9, -16, 32, 122, 122, 32, -16, -9] / 258`) into `Chroma` (`P010` 10-bit 4:2:0).
    - `encode_rgb_to_yuv_ps_y.fxo` runs a 10-iteration sharp-YUV binary search for `Y`.
 4. **Headset Decode & Despill (Steam Frame `vrcompositor`):**
    - Hardware HEVC 10-bit decode feeds **raw unconverted YUV** directly to Vulkan fragment shaders (`VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`, channel mapping `.r = V (Cr)`, `.g = Y`, `.b = U (Cb)`):
@@ -45,8 +45,8 @@ Over the entire RGB cube $(R, G, B) \in [0, 1]^3$ and all $Y \in [0, 1]$:
 - **In-band magic block `(Y = 0.5, U = 1.0, V = 0.0)`:** $M = -1.1785$ (margin **`-0.4542`**, ~465 steps in 10-bit HEVC; threshold `M < -0.85`)
 
 ### Preventing 8-Tap Filter Overshoot & 4:2:0 / HEVC Edge Fringing
-1. **8-tap overshoot clamp:** Valve’s stock chroma filter has negative lobes summing to `-0.195` per axis (`[-0.47, +1.49]` in 2D) and does not clamp filtered RGB before computing `(U, V)`. In OOG-YUV mode, `frame-passtrue` clamps opaque filtered RGB to `[0, 1]³` so opaque pixels are mathematically guaranteed to obey $M \le +0.5457$.
-2. **Opaque tap extension:** For 2×2 chroma blocks that contain opaque pixels near a passthrough edge, passthrough taps in the 8×8 filter window are replaced by the 2×2 block's average opaque RGB—preserving exact weight sum `65536` and preventing dark/sentinel bleed.
+1. **8-tap overshoot clamp:** Valve’s stock chroma filter has negative lobes summing to `-50/258` per axis and does not clamp filtered RGB before computing `(U, V)`. In OOG-YUV mode, `frame-passtrue` clamps opaque filtered RGB to `[0, 1]³` before encoding.
+2. **Opaque tap extension:** For foreground blocks near a passthrough edge, passthrough taps in the 8×8 filter window are replaced by the 2×2 block's average opaque RGB. The weights sum to `258² = 66564`. Both modern and legacy encoders zero luma for blocks with less than 50% average opacity.
 3. **Sentinel-safe sharp-YUV luma + boundary sync:** In `encode_rgb_to_yuv_ps_y`, any luma pixel whose parent 2×2 chroma block was marked sentinel (`M > 0.65`) is forced to `Y = 0.0` (preventing bright-Y over sentinel-UV boundary blocks), and any sentinel/magic neighbor tap (`M > 0.59` or `M < -0.85`) in the sharp-YUV solver is replaced with the pixel's own clean `(U, V)`.
 4. **4-tap unmixing + 8-probe edge detection on Frame:** HEVC deblocking and hardware filtering can smear the step between opaque chroma `(0.5, 0.5)` and sentinel `(0.0, 1.0)`, producing a red border.
    - `distort_ps_achromatic_se2_ck[_dr]` samples the 4 surrounding chroma centers plus 8 outer probes (cardinal `±4 px` + diagonal `±5 px`).
@@ -64,6 +64,8 @@ Compression also pushes some opaque pixels outside the source gamut. In a Main10
 
 ## 3. End-to-End Signaling & Fail-Open Pipeline
 
+Before replacing its first shader, each Windows process checks that both proxy DLLs are identical, verifies all nine installed shaders and compiles the replacement set. An incompatible update, failed hook or rejected replacement signals both processes to stop further substitutions. Shaders already created remain active until SteamVR exits. If the Windows status script reports a fallback, close SteamVR completely before restarting it.
+
 ```mermaid
 flowchart LR
     VC["PC vrcompositor.exe<br/>(3 shaders via d3d11.dll proxy)"]
@@ -72,7 +74,7 @@ flowchart LR
     FR["Frame vrcompositor<br/>(3 shaders via Vulkan implicit layer)"]
 
     VC -- "OOG mode: full-gamut RGB + a = alpha*0.5<br/>Stock/KeyContent: stock RGB + a = 1.0" --> VL
-    VL -- "a <= 0.75: OOG sentinel (0,0,1) + top-right 16x16 magic (0.5,1,0)<br/>a > 0.75: 100% stock YUV (no magic)" --> HEVC
+    VL -- "a <= 0.75: OOG sentinel (0,0,1) + top-right 16x16 magic (0.5,1,0)<br/>a > 0.75: standard YUV (no magic)" --> HEVC
     HEVC --> FR
     FR -- "magic M < -0.85: OOG decoder (0% despill)<br/>magic absent: Valve unmodified stock chroma-key" --> OUT["Display"]
 ```

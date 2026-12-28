@@ -68,6 +68,10 @@ static uint8_t *read_file(const char *path, size_t *out_sz) {
 
 static int test_steamvr(int argc, char **argv) {
     const char *steamvr = (argc >= 2) ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR";
+    wchar_t root[1024];
+    char note[192] = {0};
+    CHECK(MultiByteToWideChar(CP_ACP, 0, steamvr, -1, root, 1024) > 0);
+    CHECK(pt_prepare_shader_set(root, note, sizeof(note)));
 
     struct {
         pt_proc_role_t role;
@@ -127,6 +131,23 @@ static int test_steamvr(int argc, char **argv) {
             }
             printf("  [compile] %-34s -> OK (%zu bytes DXBC)\n", pt_pc_shader_name(sid), out_len);
             CHECK(out != NULL && out_len > 64 && memcmp(out, "DXBC", 4) == 0);
+        }
+
+        if (sid == PT_PC_SHADER_ENCODE_CHROMA) {
+            /* A new filter sharing the old layout must not select legacy. */
+            const float taps[4] = {-9.f, -16.f, 32.f, 122.f};
+            int changed = 0;
+            for (size_t k = 0; k + 64 <= sz; k += 4) {
+                if (!memcmp(buf+k, taps, 4) && !memcmp(buf+k+16, taps+1, 4) &&
+                    !memcmp(buf+k+32, taps+2, 4) && !memcmp(buf+k+48, taps+3, 4)) {
+                    buf[k+48] ^= 1;
+                    changed = 1;
+                    break;
+                }
+            }
+            CHECK(changed);
+            CHECK(pt_verify_dxbc_shader(PT_PROC_VRSERVER, buf, sz, &sid, reason, sizeof(reason)) == PT_VERIFY_ABI_MISMATCH);
+            CHECK(sid == PT_PC_SHADER_NONE);
         }
 
         /* Mutation fail-open test on stream_view_inset_ps: shift g_bProtectContent offset 40 -> 44 */

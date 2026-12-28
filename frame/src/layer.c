@@ -35,20 +35,28 @@
 
 /* Ownership marker inspected by install/status/uninstall */
 __attribute__((visibility("default")))
-const char frame_passtrue_marker[] = "frame-passtrue-vk-layer:" PASSTRUE_VERSION_STR;
+const char frame_passtrue_marker[] = "frame-passtrue-vk-layer:" PASSTRUE_BUILD_STR;
 
 /* ---- Dispatch table tracking (instance & device keyed by loader dispatch pointer) ---- */
 static inline void *dispatch_key(const void *obj) {
     return *(void *const *)obj;
 }
 
-typedef struct {
+typedef struct inst_entry {
+    struct inst_entry *next;
     void *key;
     PFN_vkGetInstanceProcAddr get_instance_proc_addr;
     PFN_vkDestroyInstance destroy_instance;
 } inst_entry_t;
 
-typedef struct {
+typedef struct patched_module {
+    VkShaderModule handle;
+    struct patched_module *next;
+} patched_module_t;
+
+typedef struct dev_entry {
+    struct dev_entry *next;
+    patched_module_t *modules;
     void *key;
     PFN_vkGetDeviceProcAddr get_device_proc_addr;
     PFN_vkDestroyDevice destroy_device;
@@ -57,14 +65,11 @@ typedef struct {
     PFN_vkCreateGraphicsPipelines create_graphics_pipelines;
 } dev_entry_t;
 
-#define MAX_DISPATCH 32
-#define MAX_PATCHED_MODS 64
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static inst_entry_t g_insts[MAX_DISPATCH];
-static dev_entry_t g_devs[MAX_DISPATCH];
-static VkShaderModule g_patched_mods[MAX_PATCHED_MODS];
+static inst_entry_t *g_insts;
+static dev_entry_t *g_devs;
 
-static bool g_is_vrcompositor_checked = false;
+static pthread_once_t g_role_once = PTHREAD_ONCE_INIT;
 static bool g_is_vrcompositor = false;
 
 static uint32_t g_distort_patched = 0;
@@ -72,14 +77,10 @@ static uint32_t g_fsharp_patched = 0;
 static uint32_t g_fallback_count = 0;
 static char g_last_note[160] = "initialized";
 
-static bool check_is_vrcompositor(void) {
-    if (g_is_vrcompositor_checked) return g_is_vrcompositor;
-    g_is_vrcompositor_checked = true;
-
+static void init_role(void) {
     const char *dis = getenv("DISABLE_VK_LAYER_FRAME_PASSTRUE");
     if (dis && dis[0] != '\0' && strcmp(dis, "0") != 0) {
-        g_is_vrcompositor = false;
-        return false;
+        return;
     }
 
     char comm[64] = {0};
@@ -96,6 +97,10 @@ static bool check_is_vrcompositor(void) {
         }
         fclose(f);
     }
+}
+
+static bool check_is_vrcompositor(void) {
+    pthread_once(&g_role_once, init_role);
     return g_is_vrcompositor;
 }
 
@@ -126,7 +131,7 @@ static void write_runtime_state_locked(void) {
             "fsharp_ck_patched=%u\n"
             "fallback_count=%u\n"
             "last_note=%s\n",
-            PASSTRUE_VERSION_STR,
+            PASSTRUE_BUILD_STR,
             (int)getpid(),
             (long long)time(NULL),
             g_distort_patched,
@@ -138,15 +143,15 @@ static void write_runtime_state_locked(void) {
 }
 
 static inst_entry_t *find_inst_locked(void *key) {
-    for (int i = 0; i < MAX_DISPATCH; i++) {
-        if (g_insts[i].key == key) return &g_insts[i];
+    for (inst_entry_t *e = g_insts; e; e = e->next) {
+        if (e->key == key) return e;
     }
     return NULL;
 }
 
 static dev_entry_t *find_dev_locked(void *key) {
-    for (int i = 0; i < MAX_DISPATCH; i++) {
-        if (g_devs[i].key == key) return &g_devs[i];
+    for (dev_entry_t *e = g_devs; e; e = e->next) {
+        if (e->key == key) return e;
     }
     return NULL;
 }
@@ -171,33 +176,20 @@ static VkLayerDeviceCreateInfo *find_device_chain_info(const VkDeviceCreateInfo 
     return chain;
 }
 
-static void track_patched_mod_locked(VkShaderModule mod) {
-    if (mod == VK_NULL_HANDLE) return;
-    for (int i = 0; i < MAX_PATCHED_MODS; i++) {
-        if (g_patched_mods[i] == mod) return;
-    }
-    for (int i = 0; i < MAX_PATCHED_MODS; i++) {
-        if (g_patched_mods[i] == VK_NULL_HANDLE) {
-            g_patched_mods[i] = mod;
+static void untrack_patched_mod_locked(dev_entry_t *dev, VkShaderModule mod) {
+    for (patched_module_t **p = &dev->modules; *p; p = &(*p)->next) {
+        if ((*p)->handle == mod) {
+            patched_module_t *removed = *p;
+            *p = removed->next;
+            free(removed);
             return;
         }
     }
 }
 
-static void untrack_patched_mod_locked(VkShaderModule mod) {
-    if (mod == VK_NULL_HANDLE) return;
-    for (int i = 0; i < MAX_PATCHED_MODS; i++) {
-        if (g_patched_mods[i] == mod) {
-            g_patched_mods[i] = VK_NULL_HANDLE;
-            return;
-        }
-    }
-}
-
-static bool is_patched_mod_locked(VkShaderModule mod) {
-    if (mod == VK_NULL_HANDLE) return false;
-    for (int i = 0; i < MAX_PATCHED_MODS; i++) {
-        if (g_patched_mods[i] == mod) return true;
+static bool is_patched_mod_locked(const dev_entry_t *dev, VkShaderModule mod) {
+    for (const patched_module_t *p = dev->modules; p; p = p->next) {
+        if (p->handle == mod) return true;
     }
     return false;
 }
@@ -243,12 +235,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL passtrue_CreateShaderModule(
         mod_ci.pCode = patched_words;
         mod_ci.codeSize = patched_count * sizeof(uint32_t);
 
+        patched_module_t *tracked = malloc(sizeof(*tracked));
+        if (!tracked) {
+            free(patched_words);
+            pthread_mutex_lock(&g_lock);
+            g_fallback_count++;
+            snprintf(g_last_note, sizeof(g_last_note), "cannot track shader module; fell back to stock");
+            write_runtime_state_locked();
+            pthread_mutex_unlock(&g_lock);
+            return next_fn(device, pCreateInfo, pAllocator, pShaderModule);
+        }
         VkResult res = next_fn(device, &mod_ci, pAllocator, pShaderModule);
         free(patched_words);
 
         if (res == VK_SUCCESS) {
             pthread_mutex_lock(&g_lock);
-            if (pShaderModule) track_patched_mod_locked(*pShaderModule);
+            tracked->handle = *pShaderModule;
+            tracked->next = de->modules;
+            de->modules = tracked;
             if (kind == PASSTRUE_SHADER_DISTORT_CK) g_distort_patched++;
             else if (kind == PASSTRUE_SHADER_FSHARP_CK) g_fsharp_patched++;
             snprintf(g_last_note, sizeof(g_last_note), "%s", reason);
@@ -259,6 +263,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL passtrue_CreateShaderModule(
             return VK_SUCCESS;
         }
 
+        free(tracked);
         /* Driver rejected patched module -> fail open to Valve's original SPIR-V */
         pthread_mutex_lock(&g_lock);
         g_fallback_count++;
@@ -292,7 +297,7 @@ static VKAPI_ATTR void VKAPI_CALL passtrue_DestroyShaderModule(
     pthread_mutex_lock(&g_lock);
     dev_entry_t *de = find_dev_locked(dispatch_key(device));
     if (de) next_fn = de->destroy_shader_module;
-    untrack_patched_mod_locked(shaderModule);
+    if (de) untrack_patched_mod_locked(de, shaderModule);
     pthread_mutex_unlock(&g_lock);
     if (next_fn) next_fn(device, shaderModule, pAllocator);
 }
@@ -334,12 +339,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL passtrue_CreateGraphicsPipelines(
     pthread_mutex_lock(&g_lock);
     dev_entry_t *de = find_dev_locked(dispatch_key(device));
     if (de) next_fn = de->create_graphics_pipelines;
-    if (pCreateInfos) {
+    if (de && pCreateInfos) {
         for (uint32_t i = 0; i < createInfoCount && !touches_patched; i++) {
             const VkGraphicsPipelineCreateInfo *ci = &pCreateInfos[i];
             if (!ci->pStages) continue;
             for (uint32_t s = 0; s < ci->stageCount; s++) {
-                if (is_patched_mod_locked(ci->pStages[s].module)) {
+                if (is_patched_mod_locked(de, ci->pStages[s].module)) {
                     touches_patched = true;
                     break;
                 }
@@ -401,18 +406,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL passtrue_CreateInstance(
     PFN_vkCreateInstance next_ci = (PFN_vkCreateInstance)next_gipa(VK_NULL_HANDLE, "vkCreateInstance");
     if (!next_ci) return VK_ERROR_INITIALIZATION_FAILED;
 
+    inst_entry_t *slot = calloc(1, sizeof(*slot));
+    if (!slot) return VK_ERROR_OUT_OF_HOST_MEMORY;
     VkResult res = next_ci(pCreateInfo, pAllocator, pInstance);
-    if (res != VK_SUCCESS) return res;
-
+    if (res != VK_SUCCESS) { free(slot); return res; }
+    slot->key = dispatch_key(*pInstance);
+    slot->get_instance_proc_addr = next_gipa;
+    slot->destroy_instance = (PFN_vkDestroyInstance)next_gipa(*pInstance, "vkDestroyInstance");
     pthread_mutex_lock(&g_lock);
-    void *k = dispatch_key(*pInstance);
-    inst_entry_t *slot = find_inst_locked(k);
-    if (!slot) slot = find_inst_locked(NULL);
-    if (slot) {
-        slot->key = k;
-        slot->get_instance_proc_addr = next_gipa;
-        slot->destroy_instance = (PFN_vkDestroyInstance)next_gipa(*pInstance, "vkDestroyInstance");
-    }
+    slot->next = g_insts;
+    g_insts = slot;
     if (check_is_vrcompositor()) {
         write_runtime_state_locked();
     }
@@ -428,10 +431,13 @@ static VKAPI_ATTR void VKAPI_CALL passtrue_DestroyInstance(
     if (instance == VK_NULL_HANDLE) return;
     PFN_vkDestroyInstance next_di = NULL;
     pthread_mutex_lock(&g_lock);
-    inst_entry_t *slot = find_inst_locked(dispatch_key(instance));
-    if (slot) {
+    inst_entry_t **link = &g_insts;
+    while (*link && (*link)->key != dispatch_key(instance)) link = &(*link)->next;
+    if (*link) {
+        inst_entry_t *slot = *link;
         next_di = slot->destroy_instance;
-        memset(slot, 0, sizeof(*slot));
+        *link = slot->next;
+        free(slot);
     }
     pthread_mutex_unlock(&g_lock);
     if (next_di) next_di(instance, pAllocator);
@@ -453,21 +459,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL passtrue_CreateDevice(
     PFN_vkCreateDevice next_cd = (PFN_vkCreateDevice)next_gipa(VK_NULL_HANDLE, "vkCreateDevice");
     if (!next_cd) return VK_ERROR_INITIALIZATION_FAILED;
 
+    dev_entry_t *slot = calloc(1, sizeof(*slot));
+    if (!slot) return VK_ERROR_OUT_OF_HOST_MEMORY;
     VkResult res = next_cd(physicalDevice, pCreateInfo, pAllocator, pDevice);
-    if (res != VK_SUCCESS) return res;
-
+    if (res != VK_SUCCESS) { free(slot); return res; }
+    slot->key = dispatch_key(*pDevice);
+    slot->get_device_proc_addr = next_gdpa;
+    slot->destroy_device = (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
+    slot->create_shader_module = (PFN_vkCreateShaderModule)next_gdpa(*pDevice, "vkCreateShaderModule");
+    slot->destroy_shader_module = (PFN_vkDestroyShaderModule)next_gdpa(*pDevice, "vkDestroyShaderModule");
+    slot->create_graphics_pipelines = (PFN_vkCreateGraphicsPipelines)next_gdpa(*pDevice, "vkCreateGraphicsPipelines");
     pthread_mutex_lock(&g_lock);
-    void *k = dispatch_key(*pDevice);
-    dev_entry_t *slot = find_dev_locked(k);
-    if (!slot) slot = find_dev_locked(NULL);
-    if (slot) {
-        slot->key = k;
-        slot->get_device_proc_addr = next_gdpa;
-        slot->destroy_device = (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
-        slot->create_shader_module = (PFN_vkCreateShaderModule)next_gdpa(*pDevice, "vkCreateShaderModule");
-        slot->destroy_shader_module = (PFN_vkDestroyShaderModule)next_gdpa(*pDevice, "vkDestroyShaderModule");
-        slot->create_graphics_pipelines = (PFN_vkCreateGraphicsPipelines)next_gdpa(*pDevice, "vkCreateGraphicsPipelines");
-    }
+    slot->next = g_devs;
+    g_devs = slot;
     pthread_mutex_unlock(&g_lock);
 
     return VK_SUCCESS;
@@ -480,10 +484,14 @@ static VKAPI_ATTR void VKAPI_CALL passtrue_DestroyDevice(
     if (device == VK_NULL_HANDLE) return;
     PFN_vkDestroyDevice next_dd = NULL;
     pthread_mutex_lock(&g_lock);
-    dev_entry_t *slot = find_dev_locked(dispatch_key(device));
-    if (slot) {
+    dev_entry_t **link = &g_devs;
+    while (*link && (*link)->key != dispatch_key(device)) link = &(*link)->next;
+    if (*link) {
+        dev_entry_t *slot = *link;
         next_dd = slot->destroy_device;
-        memset(slot, 0, sizeof(*slot));
+        *link = slot->next;
+        while (slot->modules) untrack_patched_mod_locked(slot, slot->modules->handle);
+        free(slot);
     }
     pthread_mutex_unlock(&g_lock);
     if (next_dd) next_dd(device, pAllocator);

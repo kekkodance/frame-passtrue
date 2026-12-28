@@ -26,7 +26,7 @@ Disconnect from your PC, open **Konsole** on your Steam Frame, and type in:
 curl -fsSL https://raw.githubusercontent.com/kekkodance/frame-passtrue/main/install.sh | sh
 ```
 
-SteamVR will restart on the headset. You don't need `sudo` or any build tools.
+SteamVR will restart if it's running. If it's stopped, start it and run `~/.local/share/frame-passtrue/status.sh`. Check for **layer LOADED** before continuing. You don't need `sudo` or any build tools.
 
 ### Windows PC
 
@@ -39,6 +39,10 @@ irm https://raw.githubusercontent.com/kekkodance/frame-passtrue/main/install.ps1
 Then in the headset, connect to your PC through **Steam Link**, enable **passthrough** and open your desktop.
 
 To update, run both commands again in the same order.
+
+To check the Windows installation while connected, run `powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\frame-passtrue\status.ps1"`. Both processes should show `patched_count` above zero and `fallback_count=0`.
+
+If you see red instead of passthrough, close SteamVR on your PC and run `powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\frame-passtrue\toggle.ps1" off`. Restart SteamVR. Use `on` to re-enable it after checking both installations.
 
 ## How does it work?
 
@@ -76,6 +80,9 @@ To build locally:
 ```sh
 # On aarch64 Linux with Vulkan headers (or x86_64 Linux with gcc-aarch64-linux-gnu):
 make -C frame
+
+# Test without SteamVR (requires SPIR-V Tools, Python 3, NumPy and FFmpeg):
+make -C frame test-ci
 ```
 
 ```powershell

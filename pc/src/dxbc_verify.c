@@ -104,7 +104,7 @@ static bool parse_rdef(const uint8_t *rdef, size_t rdef_sz, parsed_rdef_t *out) 
         if (s_var >= 24 && s_var <= 64) var_stride = s_var;
     }
 
-    if (rb_count > 16) rb_count = 16;
+    if (rb_count > 16) return false;
     for (uint32_t i = 0; i < rb_count; i++) {
         size_t o = (size_t)rb_off + (size_t)i * rb_stride;
         if (o + 32 > rdef_sz) return false;
@@ -120,7 +120,7 @@ static bool parse_rdef(const uint8_t *rdef, size_t rdef_sz, parsed_rdef_t *out) 
 
     /* Parse constant buffers */
 
-    if (cb_count > 8) cb_count = 8;
+    if (cb_count > 8) return false;
     for (uint32_t i = 0; i < cb_count; i++) {
         size_t o = (size_t)cb_off + (size_t)i * cb_stride;
         if (o + 24 > rdef_sz) return false;
@@ -141,7 +141,7 @@ static bool parse_rdef(const uint8_t *rdef, size_t rdef_sz, parsed_rdef_t *out) 
             }
         }
 
-        if (vcnt > 32) vcnt = 32;
+        if (vcnt > 32) return false;
         for (uint32_t v = 0; v < vcnt; v++) {
             size_t vo = (size_t)voff + (size_t)v * var_stride;
             if (vo + 24 > rdef_sz) return false;
@@ -205,18 +205,22 @@ static uint32_t count_textures(const parsed_rdef_t *r) {
 
 /* Check if SHDR/SHEX chunk contains the 8-tap chroma filter ICB constants (-9, -16, 32, 122) */
 static bool shex_has_8tap_icb(const uint8_t *shex, size_t shex_sz) {
-    if (!shex || shex_sz < 32) return false;
+    if (!shex || shex_sz < 128) return false;
     /* In DXBC dcl_immediateConstantBuffer, each entry is 4 floats (16 bytes):
      * {-9.0f, 0, 0, 0}, {-16.0f, 0, 0, 0}, {32.0f, 0, 0, 0}, {122.0f, 0, 0, 0} */
     const uint32_t f_m9 = 0xc1100000u;   /* -9.0f */
     const uint32_t f_m16 = 0xc1800000u;  /* -16.0f */
     const uint32_t f_32 = 0x42000000u;   /* 32.0f */
     const uint32_t f_122 = 0x42f40000u;  /* 122.0f */
-    for (size_t off = 0; off + 64 <= shex_sz; off += 4) {
+    for (size_t off = 0; off + 128 <= shex_sz; off += 4) {
         if (rd32(shex + off + 0) == f_m9 &&
             rd32(shex + off + 16) == f_m16 &&
             rd32(shex + off + 32) == f_32 &&
-            rd32(shex + off + 48) == f_122) {
+            rd32(shex + off + 48) == f_122 &&
+            rd32(shex + off + 64) == f_122 &&
+            rd32(shex + off + 80) == f_32 &&
+            rd32(shex + off + 96) == f_m16 &&
+            rd32(shex + off + 112) == f_m9) {
             return true;
         }
     }
@@ -251,7 +255,7 @@ pt_verify_status_t pt_verify_dxbc_shader(
     uint32_t total_sz = rd32(bytecode + 24);
     uint32_t chunk_cnt = rd32(bytecode + 28);
     if (total_sz > bytecode_len || chunk_cnt == 0 || chunk_cnt > 32 ||
-        32 + (size_t)chunk_cnt * 4 > bytecode_len) {
+        32 + (size_t)chunk_cnt * 4 > total_sz) {
         return PT_VERIFY_NO_MATCH;
     }
 
@@ -260,10 +264,10 @@ pt_verify_status_t pt_verify_dxbc_shader(
 
     for (uint32_t i = 0; i < chunk_cnt; i++) {
         uint32_t off = rd32(bytecode + 32 + i * 4);
-        if ((size_t)off + 8 > bytecode_len) return PT_VERIFY_NO_MATCH;
+        if ((size_t)off + 8 > total_sz) return PT_VERIFY_NO_MATCH;
         uint32_t fcc = rd32(bytecode + off);
         uint32_t csz = rd32(bytecode + off + 4);
-        if ((size_t)off + 8 + csz > bytecode_len) return PT_VERIFY_NO_MATCH;
+        if ((size_t)off + 8 + csz > total_sz) return PT_VERIFY_NO_MATCH;
         const uint8_t *payload = bytecode + off + 8;
         if (fcc == FOURCC('R', 'D', 'E', 'F')) { rdef = payload; rdef_sz = csz; }
         else if (fcc == FOURCC('S', 'H', 'E', 'X') || fcc == FOURCC('S', 'H', 'D', 'R')) { shex = payload; shex_sz = csz; }
@@ -271,13 +275,14 @@ pt_verify_status_t pt_verify_dxbc_shader(
         else if (fcc == FOURCC('O', 'S', 'G', 'N')) { osgn = payload; osgn_sz = csz; }
     }
 
-    if (!rdef || !shex) return PT_VERIFY_NO_MATCH;
+    if (!rdef || !shex || shex_sz < 8 || rd32(shex) != 0x50u ||
+        (size_t)rd32(shex + 4) * 4 != shex_sz) return PT_VERIFY_NO_MATCH;
 
     parsed_rdef_t pr;
     if (!parse_rdef(rdef, rdef_sz, &pr)) return PT_VERIFY_NO_MATCH;
 
     /* Must be Pixel Shader 5.0 (0xffff, 5.0) */
-    if (pr.prog_type != 0xffffu || pr.ver_major != 5) {
+    if (pr.prog_type != 0xffffu || pr.ver_major != 5 || pr.ver_minor != 0) {
         return PT_VERIFY_NO_MATCH;
     }
 
@@ -411,6 +416,16 @@ pt_verify_status_t pt_verify_dxbc_shader(
                         if (out_id) *out_id = PT_PC_SHADER_ENCODE_CHROMA;
                         set_reason(reason_buf, reason_buf_size, "verified encode_rgb_to_yuv_ps_chroma");
                     } else {
+                        /* A new filter sharing this layout is not automatically
+                         * legacy. Only accept the known legacy DXBC identifier. */
+                        static const uint8_t legacy_id[16] = {
+                            0x1a,0xfb,0x81,0x4c,0x6f,0x9b,0xe3,0x1b,
+                            0x99,0x50,0x97,0xe9,0x5b,0x3e,0xe3,0x3e
+                        };
+                        if (memcmp(bytecode + 4, legacy_id, sizeof(legacy_id)) != 0) {
+                            set_reason(reason_buf, reason_buf_size, "unrecognized chroma filter");
+                            return PT_VERIFY_ABI_MISMATCH;
+                        }
                         if (out_id) *out_id = PT_PC_SHADER_ENCODE_LEGACY_CHROMA;
                         set_reason(reason_buf, reason_buf_size, "verified encode_rgb_to_yuv_legacy_ps_chroma");
                     }

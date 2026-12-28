@@ -27,7 +27,7 @@
 
 /* Exported ownership marker read by install/status/uninstall scripts */
 __declspec(dllexport)
-const char frame_passtrue_marker[] = "frame-passtrue-d3d11-proxy:" PASSTRUE_VERSION_STR;
+const char frame_passtrue_marker[] = "frame-passtrue-d3d11-proxy:" PASSTRUE_BUILD_STR;
 
 /* ---- System32 d3d11.dll forwarding table ---- */
 #define NUM_FWD_EXPORTS 49
@@ -125,11 +125,28 @@ static INIT_ONCE g_role_once = INIT_ONCE_STATIC_INIT;
 static pt_proc_role_t g_role = PT_PROC_OTHER;
 static int g_enabled = 1;
 static wchar_t g_state_dir[MAX_PATH] = {0};
+static wchar_t g_steamvr_root[MAX_PATH] = {0};
+/* Both processes keep the same manual-reset event alive for the VR session.
+ * The OS releases it when the last process exits. */
+static HANDLE g_stop_patching;
+
+static HANDLE open_session_event(void) {
+    /* Scope the signal to this SteamVR directory, including for isolated tests. */
+    wchar_t name[MAX_PATH];
+    static const wchar_t prefix[] = L"Local\\frame-passtrue-stop:";
+    if (!g_steamvr_root[0] ||
+        _snwprintf_s(name, MAX_PATH, _TRUNCATE, L"%ls%ls", prefix, g_steamvr_root) < 0)
+        return NULL;
+    wchar_t *root = name + wcslen(prefix);
+    for (wchar_t *p = root; *p; ++p) if (*p == L'\\') *p = L'/';
+    _wcslwr_s(root, MAX_PATH - wcslen(prefix));
+    return CreateEventW(NULL, TRUE, FALSE, name);
+}
 
 static int read_config_enabled(const wchar_t *dir) {
     wchar_t env_val[16];
     DWORD en = GetEnvironmentVariableW(L"DISABLE_FRAME_PASSTRUE", env_val, 16);
-    if (en > 0 && wcscmp(env_val, L"0") != 0) return 0;
+    if (en >= 16 || (en > 0 && wcscmp(env_val, L"0") != 0)) return 0;
 
     wchar_t cfg_path[MAX_PATH];
     _snwprintf_s(cfg_path, MAX_PATH, _TRUNCATE, L"%s\\config.ini", dir);
@@ -161,13 +178,22 @@ static BOOL CALLBACK init_role_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     }
 
     if (g_role != PT_PROC_OTHER) {
+        wchar_t *end = exe_path + len;
+        for (int i = 0; i < 3 && end; ++i) {
+            end = wcsrchr(exe_path, L'\\');
+            if (end) *end = 0;
+        }
+        if (end) wcscpy_s(g_steamvr_root, MAX_PATH, exe_path);
+        g_stop_patching = open_session_event();
         wchar_t local_app[MAX_PATH];
         DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
-        if (n > 0 && n + 32 < MAX_PATH) {
+        if (n > 0 && n + 48 < MAX_PATH) {
             _snwprintf_s(g_state_dir, MAX_PATH, _TRUNCATE, L"%s\\frame-passtrue", local_app);
             CreateDirectoryW(g_state_dir, NULL);
             g_enabled = read_config_enabled(g_state_dir);
-        }
+        } else g_enabled = 0;
+        if (!g_stop_patching) g_enabled = 0;
+        if (!g_enabled && g_stop_patching) SetEvent(g_stop_patching);
     }
     return TRUE;
 }
@@ -181,7 +207,7 @@ static SRWLOCK g_state_lock = SRWLOCK_INIT;
 static uint32_t g_patched_mask = 0;
 static uint32_t g_patched_count = 0;
 static uint32_t g_fallback_count = 0;
-static int g_abi_failed = 0;
+static volatile LONG g_abi_failed = 0;
 static char g_last_note[192] = "loaded";
 
 static void write_state_locked(void) {
@@ -205,11 +231,11 @@ static void write_state_locked(void) {
             "patched_mask=0x%03x\n"
             "fallback_count=%u\n"
             "last_note=%s\n",
-            PASSTRUE_VERSION_STR,
+            PASSTRUE_BUILD_STR,
             (g_role == PT_PROC_VRCOMPOSITOR) ? "vrcompositor" : "vrserver",
             (unsigned long)GetCurrentProcessId(),
             g_enabled,
-            g_abi_failed,
+            (int)InterlockedCompareExchange(&g_abi_failed, 0, 0),
             (long long)time(NULL),
             g_patched_count,
             g_patched_mask,
@@ -217,6 +243,47 @@ static void write_state_locked(void) {
             g_last_note);
     fclose(f);
     MoveFileExW(tmp_path, dst_path, MOVEFILE_REPLACE_EXISTING);
+}
+
+static void stop_patching_locked(void) {
+    InterlockedExchange(&g_abi_failed, 1);
+    if (g_stop_patching) SetEvent(g_stop_patching);
+    g_fallback_count++;
+}
+
+static int matching_proxy_files(void) {
+    wchar_t path[MAX_PATH + 64];
+    FILE *a = NULL, *b = NULL;
+    _snwprintf_s(path, MAX_PATH + 64, _TRUNCATE, L"%ls\\bin\\win64\\d3d11.dll", g_steamvr_root);
+    if (_wfopen_s(&a, path, L"rb") != 0) return 0;
+    _snwprintf_s(path, MAX_PATH + 64, _TRUNCATE, L"%ls\\drivers\\vrlink\\bin\\win64\\d3d11.dll", g_steamvr_root);
+    int same = 0;
+    if (_wfopen_s(&b, path, L"rb") == 0) {
+        unsigned char left[4096], right[4096];
+        for (;;) {
+            size_t n = fread(left, 1, sizeof(left), a);
+            if (fread(right, 1, sizeof(right), b) != n || memcmp(left, right, n)) break;
+            if (!n) { same = feof(a) && feof(b); break; }
+        }
+        fclose(b);
+    }
+    fclose(a);
+    return same;
+}
+
+static INIT_ONCE g_prepare_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK prepare_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    char reason[160] = "missing or mismatched SteamVR proxy DLLs";
+    if (!g_steamvr_root[0] || !matching_proxy_files() ||
+        !pt_prepare_shader_set(g_steamvr_root, reason, sizeof(reason))) {
+        AcquireSRWLockExclusive(&g_state_lock);
+        stop_patching_locked();
+        snprintf(g_last_note, sizeof(g_last_note), "preflight failed: %s", reason);
+        write_state_locked();
+        ReleaseSRWLockExclusive(&g_state_lock);
+    }
+    return TRUE;
 }
 
 /* ---- ID3D11Device::CreatePixelShader vtable hook ---- */
@@ -265,7 +332,7 @@ static HRESULT STDMETHODCALLTYPE hooked_CreatePixelShader(
     PFN_CreatePixelShader orig = lookup_orig_create_ps(This);
     if (!orig) return E_FAIL;
 
-    if (!g_enabled || g_abi_failed || pClassLinkage != NULL ||
+    if (!g_enabled || InterlockedCompareExchange(&g_abi_failed, 0, 0) || pClassLinkage != NULL ||
         !pShaderBytecode || BytecodeLength < 32) {
         return orig(This, pShaderBytecode, BytecodeLength, pClassLinkage, ppPixelShader);
     }
@@ -282,6 +349,17 @@ static HRESULT STDMETHODCALLTYPE hooked_CreatePixelShader(
     );
 
     if (vst == PT_VERIFY_MATCH && sid != PT_PC_SHADER_NONE) {
+        InitOnceExecuteOnce(&g_prepare_once, prepare_cb, NULL, NULL);
+        if (WaitForSingleObject(g_stop_patching, 0) != WAIT_TIMEOUT) {
+            AcquireSRWLockExclusive(&g_state_lock);
+            if (!g_abi_failed) {
+                stop_patching_locked();
+                snprintf(g_last_note, sizeof(g_last_note), "peer disabled patching; restart SteamVR");
+                write_state_locked();
+            }
+            ReleaseSRWLockExclusive(&g_state_lock);
+            return orig(This, pShaderBytecode, BytecodeLength, pClassLinkage, ppPixelShader);
+        }
         const uint8_t *patched = NULL;
         size_t patched_len = 0;
         char cerr[192] = {0};
@@ -292,15 +370,15 @@ static HRESULT STDMETHODCALLTYPE hooked_CreatePixelShader(
                 AcquireSRWLockExclusive(&g_state_lock);
                 g_patched_mask |= (1u << (unsigned)sid);
                 g_patched_count++;
-                snprintf(g_last_note, sizeof(g_last_note), "patched %s", pt_pc_shader_name(sid));
+                if (!g_abi_failed)
+                    snprintf(g_last_note, sizeof(g_last_note), "patched %s", pt_pc_shader_name(sid));
                 write_state_locked();
                 ReleaseSRWLockExclusive(&g_state_lock);
                 return hr;
             }
             /* D3D11 rejected patched shader -> fail open to Valve's original bytecode */
             AcquireSRWLockExclusive(&g_state_lock);
-            g_fallback_count++;
-            g_abi_failed = 1;
+            stop_patching_locked();
             snprintf(g_last_note, sizeof(g_last_note), "D3D11 rejected %s (0x%08lx), fell back to stock",
                      pt_pc_shader_name(sid), (unsigned long)hr);
             write_state_locked();
@@ -310,8 +388,7 @@ static HRESULT STDMETHODCALLTYPE hooked_CreatePixelShader(
 
         /* Compiler unavailable/error -> fail open */
         AcquireSRWLockExclusive(&g_state_lock);
-        g_fallback_count++;
-        g_abi_failed = 1;
+        stop_patching_locked();
         snprintf(g_last_note, sizeof(g_last_note), "compile fallback (%s): %.120s",
                  pt_pc_shader_name(sid), cerr);
         write_state_locked();
@@ -322,8 +399,7 @@ static HRESULT STDMETHODCALLTYPE hooked_CreatePixelShader(
     if (vst == PT_VERIFY_ABI_MISMATCH) {
         /* Target shader ABI changed in a SteamVR update -> fail open & disable patching for this session */
         AcquireSRWLockExclusive(&g_state_lock);
-        g_fallback_count++;
-        g_abi_failed = 1;
+        stop_patching_locked();
         snprintf(g_last_note, sizeof(g_last_note), "ABI mismatch (fail-open): %.140s", reason);
         write_state_locked();
         ReleaseSRWLockExclusive(&g_state_lock);
@@ -351,6 +427,7 @@ static void hook_device_vtable(ID3D11Device *dev) {
             break;
         }
     }
+    int installed = 0;
     if (slot >= 0) {
         void **entry = &vtbl[CREATE_PS_SLOT];
         if (*entry != (void *)hooked_CreatePixelShader) {
@@ -360,13 +437,19 @@ static void hook_device_vtable(ID3D11Device *dev) {
                 g_vtable_hooks[slot].orig_fn = (PFN_CreatePixelShader)(*entry);
                 InterlockedExchangePointer(entry, (void *)hooked_CreatePixelShader);
                 VirtualProtect(entry, sizeof(void *), old_prot, &old_prot);
+                installed = 1;
             }
         }
     }
     ReleaseSRWLockExclusive(&g_hook_lock);
 
     AcquireSRWLockExclusive(&g_state_lock);
-    snprintf(g_last_note, sizeof(g_last_note), "hooked ID3D11Device::CreatePixelShader");
+    if (!installed) {
+        stop_patching_locked();
+        snprintf(g_last_note, sizeof(g_last_note), "device hook unavailable; restart SteamVR");
+    } else if (!g_abi_failed) {
+        snprintf(g_last_note, sizeof(g_last_note), "hooked ID3D11Device::CreatePixelShader");
+    }
     write_state_locked();
     ReleaseSRWLockExclusive(&g_state_lock);
 }

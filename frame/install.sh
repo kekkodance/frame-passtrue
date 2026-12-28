@@ -68,6 +68,27 @@ SRC_UNINSTALL="${SCRIPT_DIR}/uninstall.sh"
 [ -f "$SRC_UNINSTALL" ] || die "Missing uninstall.sh"
 grep -aFq "frame-passtrue-vk-layer:" "$SRC_SO" || die "Layer binary missing frame-passtrue ownership marker."
 
+# Refuse unexpected destinations before staging any replacements.
+for path in "$LAYER_SO" "$LAYER_JSON" "$INSTALL_DIR/status.sh" "$INSTALL_DIR/uninstall.sh"; do
+    if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+        die "Unexpected installation path: $path"
+    fi
+    if [ -e "$path.new" ] || [ -L "$path.new" ]; then
+        die "Staging path already exists: $path.new"
+    fi
+done
+if [ -f "$LAYER_SO" ]; then
+    grep -aFq 'frame-passtrue-vk-layer:' "$LAYER_SO" || die "Refusing to overwrite unrelated file: $LAYER_SO"
+fi
+if [ -f "$LAYER_JSON" ]; then
+    grep -Fq 'VK_LAYER_FRAME_passtrue' "$LAYER_JSON" || die "Refusing to overwrite unrelated file: $LAYER_JSON"
+fi
+for path in "$INSTALL_DIR/status.sh" "$INSTALL_DIR/uninstall.sh"; do
+    if [ -f "$path" ]; then
+        grep -Fq 'frame-passtrue:' "$path" || die "Refusing to overwrite unrelated file: $path"
+    fi
+done
+
 systemctl_user() {
     USER_RUNTIME_DIR="/run/user/$(id -u)"
     USER_BUS_ADDR="unix:path=${USER_RUNTIME_DIR}/bus"
@@ -100,6 +121,7 @@ wait_for_steamvr_health_window() {
 
 TMP_DIR="$(mktemp -d)"
 ROLLBACK=0
+RESTARTED=0
 
 backup_if_exists() {
     if [ -e "$1" ] || [ -L "$1" ]; then
@@ -108,19 +130,33 @@ backup_if_exists() {
 }
 
 restore_or_rm() {
-    rm -f -- "$1" || true
     if [ -e "$TMP_DIR/prev_$2" ] || [ -L "$TMP_DIR/prev_$2" ]; then
-        cp -a -- "$TMP_DIR/prev_$2" "$1" || true
+        cp -a -- "$TMP_DIR/prev_$2" "$1.new" && mv -f -- "$1.new" "$1"
+    else
+        rm -f -- "$1"
     fi
 }
 
 cleanup() {
     if [ "$ROLLBACK" -eq 1 ]; then
         warn "Install failed; rolling back previous frame-passtrue files..."
-        restore_or_rm "$LAYER_SO" so
-        restore_or_rm "$LAYER_JSON" json
-        restore_or_rm "${INSTALL_DIR}/status.sh" status
-        restore_or_rm "${INSTALL_DIR}/uninstall.sh" uninstall
+        failed=0
+        for path in "$LAYER_SO" "$LAYER_JSON" "$INSTALL_DIR/status.sh" "$INSTALL_DIR/uninstall.sh"; do
+            rm -f -- "$path.new" || failed=1
+        done
+        restore_or_rm "$LAYER_SO" so || failed=1
+        restore_or_rm "$LAYER_JSON" json || failed=1
+        restore_or_rm "${INSTALL_DIR}/status.sh" status || failed=1
+        restore_or_rm "${INSTALL_DIR}/uninstall.sh" uninstall || failed=1
+        rmdir "$INSTALL_DIR" 2>/dev/null || true
+        if [ "$failed" -ne 0 ]; then
+            warn "Rollback incomplete. Previous files saved in $TMP_DIR"
+            return
+        fi
+        if [ "$RESTARTED" -eq 1 ]; then
+            wait_for_steamvr_health_window
+            systemctl_user restart steamvr.service || warn "Could not restart SteamVR after rollback."
+        fi
     fi
     rm -rf -- "$TMP_DIR" || true
 }
@@ -152,28 +188,29 @@ mv -f -- "${INSTALL_DIR}/uninstall.sh.new" "${INSTALL_DIR}/uninstall.sh"
 install -m 0644 "${TMP_DIR}/VkLayer_frame_passtrue.json" "${LAYER_JSON}.new"
 mv -f -- "${LAYER_JSON}.new" "$LAYER_JSON"
 
-ROLLBACK=0
-ok "Installed Vulkan implicit layer to ${INSTALL_DIR}"
-
 if [ "$NO_RESTART" -eq 0 ]; then
     if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
         wait_for_steamvr_health_window
         log "Restarting steamvr.service to load Vulkan implicit layer..."
-        systemctl_user restart steamvr.service
+        RESTARTED=1
+        systemctl_user restart steamvr.service || die "SteamVR restart failed."
         # Wait briefly for vrcompositor to initialize
         i=0
         while [ "$i" -lt 15 ]; do
             pid="$(pgrep -x vrcompositor | head -n1 || true)"
-            if [ -n "$pid" ] && grep -Fq "libVkLayer_frame_passtrue.so" "/proc/${pid}/maps" 2>/dev/null; then
+            if [ -n "$pid" ] && grep -q 'libVkLayer_frame_passtrue\.so$' "/proc/${pid}/maps" 2>/dev/null; then
                 ok "vrcompositor (PID ${pid}) loaded libVkLayer_frame_passtrue.so!"
                 break
             fi
             sleep 1
             i=$((i + 1))
         done
+        [ "$i" -lt 15 ] || die "SteamVR did not load the layer within 15 seconds. Do not enable the PC component."
     else
-        warn "steamvr.service is not currently active; layer will load on next SteamVR start."
+        warn "SteamVR is inactive. Start it and verify the layer with status.sh before installing on the PC."
     fi
 fi
 
+ROLLBACK=0
+ok "Installed Vulkan implicit layer to ${INSTALL_DIR}"
 log "Run ${INSTALL_DIR}/status.sh anytime to inspect live shader status."

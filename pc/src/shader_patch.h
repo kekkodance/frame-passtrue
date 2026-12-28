@@ -23,6 +23,9 @@ int pt_get_patched_shader_dxbc(
     size_t err_buf_size
 );
 
+/* Verify the compositor and encoder as one set before replacing either. */
+int pt_prepare_shader_set(const wchar_t *root, char *reason, size_t reason_size);
+
 #ifdef __cplusplus
 }
 #endif

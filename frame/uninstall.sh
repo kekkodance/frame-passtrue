@@ -21,7 +21,7 @@ done
 INSTALL_DIR="${HOME}/.local/share/frame-passtrue"
 LAYER_JSON="${HOME}/.local/share/vulkan/implicit_layer.d/VkLayer_frame_passtrue.json"
 LAYER_SO="${INSTALL_DIR}/libVkLayer_frame_passtrue.so"
-STATE_DIR="/run/user/$(id -u)/frame-passtrue"
+STATE_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/frame-passtrue"
 LOCK_PATH="${HOME}/.local/state/frame-passtrue/operation.lock"
 
 log()  { printf '[frame-passtrue] %s\n' "$1"; }
@@ -81,9 +81,14 @@ if [ -f "$LAYER_SO" ]; then
     fi
 fi
 
-rm -f -- "${INSTALL_DIR}/status.sh" "${INSTALL_DIR}/uninstall.sh"
+for path in "$INSTALL_DIR/status.sh" "$INSTALL_DIR/uninstall.sh"; do
+    if [ -f "$path" ] && grep -Fq 'frame-passtrue:' "$path"; then
+        rm -f -- "$path"
+    fi
+done
 rmdir -- "$INSTALL_DIR" 2>/dev/null || true
-rm -rf -- "$STATE_DIR" 2>/dev/null || true
+rm -f -- "$STATE_DIR/state" "$STATE_DIR"/state.*.tmp
+rmdir -- "$STATE_DIR" 2>/dev/null || true
 
 if [ "$NO_RESTART" -eq 0 ]; then
     if systemctl_user is-active --quiet steamvr.service 2>/dev/null; then
@@ -93,4 +98,6 @@ if [ "$NO_RESTART" -eq 0 ]; then
     fi
 fi
 
-log "Uninstall complete. Steam Frame vrcompositor is back to 100% stock."
+rm -f -- "$LOCK_PATH"
+rmdir -- "$(dirname "$LOCK_PATH")" 2>/dev/null || true
+log "Uninstall complete."

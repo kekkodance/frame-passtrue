@@ -15,19 +15,20 @@ LDFLAGS ?= -shared -Wl,--version-script=src/layer.map -Wl,--as-needed -Wl,--gc-s
 
 SRCS := src/layer.c src/spirv_patch.c
 OUT := dist/libVkLayer_frame_passtrue.so
+COMMIT := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo local)
 
 PYTHON ?= python3
 SHADERS ?= /opt/steamvr/resources/shaders/vulkan
 
-.PHONY: all test test-ci clean
+.PHONY: all test test-ci clean FORCE
 
 all: $(OUT)
 
 dist:
 	mkdir -p dist
 
-$(OUT): $(SRCS) src/spirv_patch.h src/layer.map ../version.h | dist
-	$(AARCH64_CC) $(CFLAGS) -o $@ $(SRCS) $(LDFLAGS)
+$(OUT): $(SRCS) src/spirv_patch.h src/layer.map ../version.h FORCE | dist
+	$(AARCH64_CC) $(CFLAGS) -DPASSTRUE_COMMIT=$(COMMIT) -o $@ $(SRCS) $(LDFLAGS)
 
 test test-ci:
 	set -eu; tmp_dir="$$(mktemp -d)"; trap 'rm -rf "$$tmp_dir"' EXIT; \
@@ -38,8 +39,10 @@ test test-ci:
 	fi; \
 	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -o "$$tmp_dir/test_spirv_patch" tests/test_spirv_patch.c src/spirv_patch.c -lm; \
 	"$$tmp_dir/test_spirv_patch" "$$shaders" "$$tmp_dir"; \
-	for f in "$$tmp_dir"/*.spv; do spirv-val "$$f"; done; \
-	if [ "$@" = test-ci ]; then $(PYTHON) -B tests/test_pixels.py "$$tmp_dir"; fi
+	$(CC) -std=c11 -O1 -Wall -Wextra -Werror -o "$$tmp_dir/test_layer" tests/test_layer.c src/spirv_patch.c -pthread -lm; \
+	XDG_RUNTIME_DIR="$$tmp_dir" "$$tmp_dir/test_layer" "$$shaders/distort_ps_achromatic_se2_ck.spv" 2>"$$tmp_dir/layer.log" || { cat "$$tmp_dir/layer.log"; exit 1; }; \
+	for f in "$$tmp_dir"/*.spv; do spirv-val --target-env vulkan1.3 "$$f"; done; \
+	if [ "$@" = test-ci ]; then $(PYTHON) -B tests/test_pixels.py "$$tmp_dir" --ffmpeg ffmpeg; fi
 
 clean:
 	rm -rf dist

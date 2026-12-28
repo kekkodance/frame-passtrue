@@ -1,10 +1,16 @@
 # Build and unit-test frame-passtrue Windows PC D3D11 shader proxy (d3d11.dll)
 # Requires Visual Studio 2022 (MSVC x64) + Windows 10/11 SDK.
-param([switch]$BuildOnly, [switch]$CI)
+param([switch]$BuildOnly, [switch]$CI,
+      [string]$SteamVRPath = "${env:ProgramFiles(x86)}\Steam\steamapps\common\SteamVR")
 $ErrorActionPreference = "Stop"
-$testArgs = if ($CI) { "--warp" } else { "" }
+$testArgs = if ($CI) { "--warp" } else { $SteamVRPath }
 
 $PcDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$commit = 'local'
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $revision = git -C $PcDir rev-parse --short=12 HEAD 2>$null
+    if ($LASTEXITCODE -eq 0 -and $revision -match '^[0-9a-f]{12,40}$') { $commit = $revision }
+}
 $SrcDir = Join-Path $PcDir "src"
 $TestDir = Join-Path $PcDir "tests"
 $DistDir = Join-Path $PcDir "dist"
@@ -39,7 +45,7 @@ rc /nologo /i "$SrcDir" /fo"$ObjDir\version.res" "$SrcDir\version.rc"
 if errorlevel 1 exit /b 1
 
 echo [build] Compiling d3d11.dll (frame-passtrue proxy)...
-cl /nologo /O2 /W4 /WX /external:anglebrackets /external:W0 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /LD ^
+cl /nologo /O2 /W4 /WX /external:anglebrackets /external:W0 /MT /DNDEBUG /DPASSTRUE_COMMIT=$commit /D_CRT_SECURE_NO_WARNINGS /LD ^
     /I"$SrcDir" ^
     /Fo"$ObjDir\\" ^
     "$SrcDir\d3d11_proxy.c" "$SrcDir\dxbc_verify.c" "$SrcDir\shader_patch.c" ^
@@ -58,7 +64,13 @@ cl /nologo /O2 /W4 /WX /external:anglebrackets /external:W0 /MT /D_CRT_SECURE_NO
     /link kernel32.lib
 if errorlevel 1 exit /b 1
 
-"$ObjDir\test_dxbc_patch.exe" $testArgs
+"$ObjDir\test_dxbc_patch.exe" "$testArgs"
+if errorlevel 1 exit /b 1
+cl /nologo /O2 /W4 /WX /external:anglebrackets /external:W0 /EHsc /std:c++17 /MT ^
+    /Fo"$ObjDir\\" "$TestDir\test_render.cpp" "$ObjDir\dxbc_verify.obj" "$ObjDir\shader_patch.obj" ^
+    /Fe"$ObjDir\test_render.exe" /link d3d11.lib d3dcompiler.lib
+if errorlevel 1 exit /b 1
+"$ObjDir\test_render.exe" "$testArgs"
 if errorlevel 1 exit /b 1
 "@
 
@@ -67,6 +79,9 @@ Set-Content -Path $BuildBat -Value $Cmd -Encoding ASCII
 & cmd.exe /c "`"$BuildBat`""
 if ($LASTEXITCODE -ne 0) {
     throw "PC build/test failed with exit code $LASTEXITCODE"
+}
+if (!$BuildOnly -and !$CI) {
+    & "$TestDir\test_proxy.ps1" -SteamVRPath $SteamVRPath
 }
 
 Write-Output "=== Verifying Windows DLL File Properties (VS_VERSION_INFO) ==="
