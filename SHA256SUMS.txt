@@ -1,0 +1,3 @@
+# frame-passtrue d6b252be040297b6de6a498d3e2ec8d8b44ce9b4
+93a652d2586e036c32a90d0eb6b9158e2898fd39770059de149f99ee2d263e4c  frame-passtrue-frame.tar.gz
+3802ec5051fe47655580126f9ba6ef8f86ebaf9a4cb304e0bebf313f4ec08cdb  frame-passtrue-windows.zip
