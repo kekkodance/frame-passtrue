@@ -29,7 +29,7 @@ When Steam Link VR streams from a Windows PC to Valve Steam Frame with passthrou
 
 ## 2. Out-of-Gamut YUV Mathematics
 
-Because Steam Frame decodes full-range BT.709 `(Y, U, V)` directly in its fragment shaders without clamping through an intermediate RGB surface, any `(U, V)` outside the BT.709 RGB chroma hexagon is strictly disjoint from all RGB colors in `[0, 1]³`—even under arbitrary 4:2:0 luma/chroma mismatches.
+Because Steam Frame decodes full-range BT.709 `(Y, U, V)` directly in its fragment shaders without clamping through an intermediate RGB surface, any `(U, V)` outside the BT.709 RGB chroma hexagon is strictly disjoint from all RGB colors in `[0, 1]³`, even under arbitrary 4:2:0 luma/chroma mismatches.
 
 From PC `encode_rgb_to_yuv_ps_chroma.fxo`:
 $$Y = 0.2126\,R + 0.7152\,G + 0.0722\,B$$

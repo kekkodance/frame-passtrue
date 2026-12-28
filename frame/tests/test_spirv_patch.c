@@ -90,6 +90,24 @@ int main(int argc, char **argv) {
             snprintf(out_path, sizeof(out_path), "%s/%s", out_dir, cases[i].name);
             assert(write_spv(out_path, out, out_wc));
 
+            /* Also test PhysicalStorageBuffer probe instrumentation for distort_ck shaders */
+            if (kind == PASSTRUE_SHADER_DISTORT_CK) {
+                uint32_t *pout = NULL;
+                size_t pwc = 0;
+                passtrue_shader_kind_t pkind = PASSTRUE_SHADER_NONE;
+                passtrue_spv_status_t pst = passtrue_patch_spirv_ex(
+                    words, wc, 0x0000000123456780ULL, &pout, &pwc, &pkind, reason, sizeof(reason)
+                );
+                printf("[probe] %-37s -> status=%d kind=%d words=%zu->%zu (%s)\n",
+                       cases[i].name, (int)pst, (int)pkind, wc, pwc, reason);
+                assert(pst == PASSTRUE_SPV_PATCHED && pkind == PASSTRUE_SHADER_DISTORT_CK);
+                assert(pout != NULL && pwc > out_wc);
+                assert(passtrue_validate_spirv_basic(pout, pwc) == 1);
+                snprintf(out_path, sizeof(out_path), "%s/probe_%s", out_dir, cases[i].name);
+                assert(write_spv(out_path, pout, pwc));
+                free(pout);
+            }
+
             /* Test fail-open #1: corrupt binding 6 -> binding 99 */
             uint32_t *mut = (uint32_t *)malloc(wc * sizeof(uint32_t));
             memcpy(mut, words, wc * sizeof(uint32_t));

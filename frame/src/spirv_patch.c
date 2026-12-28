@@ -10,6 +10,7 @@
 enum {
     SPV_MAGIC = 0x07230203u,
 
+    OpExtension = 10,
     OpExtInstImport = 11,
     OpExtInst = 12,
     OpMemoryModel = 14,
@@ -55,6 +56,7 @@ enum {
     OpImageQuerySizeLod = 103,
 
     OpConvertUToF = 112,
+    OpBitcast = 124,
     OpFAdd = 129,
     OpFSub = 131,
     OpFMul = 133,
@@ -84,12 +86,23 @@ enum {
     /* ExecutionModel */
     ExecModel_Fragment = 4,
 
+    /* AddressingModel / StorageClass */
+    AddrModel_PhysicalStorageBuffer64 = 5348,
+    StorageClass_PhysicalStorageBuffer = 5349,
+
     /* Capabilities */
     Cap_ImageQuery = 50,
+    Cap_PhysicalStorageBufferAddresses = 5347,
 
     /* Decorations */
+    Dec_Block = 2,
+    Dec_ArrayStride = 6,
     Dec_Binding = 33,
     Dec_DescriptorSet = 34,
+    Dec_Offset = 35,
+
+    /* MemoryAccess */
+    MemAccess_Aligned = 0x2,
 
     /* ImageOperands */
     ImageOp_Lod = 0x2,
@@ -320,7 +333,12 @@ typedef struct {
     uint32_t const_int_0;        /* existing int 0 (if present) */
     uint32_t const_int_2;        /* existing int 2 (if present) */
 
+    size_t last_cap_idx;         /* index of last OpCapability */
+    size_t first_type_idx;       /* index of first OpType* / OpConstant* / OpVariable */
     size_t first_func_idx;       /* index of first OpFunction */
+    bool has_psb_cap;
+    bool has_psb_ext;
+    uint64_t probe_gpu_addr;
 
     /* For fsharp: single magic check + +/-4px edge probes emitted right after first scene sample */
     size_t fsharp_magic_after_idx;
@@ -459,6 +477,20 @@ typedef struct {
     uint32_t v3_1;
     uint32_t i_0;
     bool need_i_0;
+    /* Optional PhysicalStorageBuffer probe types/constants (when probe_gpu_addr != 0) */
+    uint32_t u_1;
+    uint32_t u_2;
+    uint32_t i_1;
+    uint32_t u_addr_lo;
+    uint32_t u_addr_hi;
+    uint32_t v2u_addr;
+    uint32_t ty_probe_arr;
+    uint32_t ty_probe_struct;
+    uint32_t ty_probe_ptr_struct;
+    uint32_t ty_probe_ptr_uint;
+    uint32_t f_0p125;
+    uint32_t f_0p005;
+    uint32_t f_0p002;
 } fresh_consts_t;
 
 static uint32_t alloc_id(uint32_t *next_id) {
@@ -513,7 +545,81 @@ static void emit_fresh_constants(word_buf_t *wb, const spv_ctx_t *ctx, const fre
         if (c->need_i_0) {
             emit_op3(wb, OpConstant, ctx->ty_int, c->i_0, 0u);
         }
+        if (ctx->probe_gpu_addr != 0) {
+            emit_op3(wb, OpConstant, ctx->ty_uint, c->u_1, 1u);
+            emit_op3(wb, OpConstant, ctx->ty_uint, c->u_2, 2u);
+            emit_op3(wb, OpConstant, ctx->ty_int, c->i_1, 1u);
+            emit_op3(wb, OpConstant, ctx->ty_uint, c->u_addr_lo, (uint32_t)(ctx->probe_gpu_addr & 0xffffffffu));
+            emit_op3(wb, OpConstant, ctx->ty_uint, c->u_addr_hi, (uint32_t)(ctx->probe_gpu_addr >> 32));
+            emit_op4(wb, OpConstantComposite, ctx->ty_v2uint, c->v2u_addr, c->u_addr_lo, c->u_addr_hi);
+            emit_op3(wb, OpTypeArray, c->ty_probe_arr, ctx->ty_uint, c->u_2);
+            emit_op2(wb, OpTypeStruct, c->ty_probe_struct, c->ty_probe_arr);
+            emit_op3(wb, OpTypePointer, c->ty_probe_ptr_struct, StorageClass_PhysicalStorageBuffer, c->ty_probe_struct);
+            emit_op3(wb, OpTypePointer, c->ty_probe_ptr_uint, StorageClass_PhysicalStorageBuffer, ctx->ty_uint);
+            emit_op3(wb, OpConstant, ctx->ty_float, c->f_0p125, float_to_bits(0.125f));
+            emit_op3(wb, OpConstant, ctx->ty_float, c->f_0p005, float_to_bits(0.005f));
+            emit_op3(wb, OpConstant, ctx->ty_float, c->f_0p002, float_to_bits(0.002f));
+        }
     }
+}
+
+static void emit_probe_extension(word_buf_t *wb) {
+    /* "SPV_KHR_physical_storage_buffer\0" = 32 bytes = 8 little-endian uint32 words */
+    static const char ext_name[32] = "SPV_KHR_physical_storage_buffer";
+    uint32_t words[9];
+    words[0] = (9u << 16) | OpExtension;
+    memcpy(&words[1], ext_name, 32);
+    wb_push_slice(wb, words, 9);
+}
+
+static void emit_probe_decorations(word_buf_t *wb, const fresh_consts_t *c) {
+    emit_op3(wb, OpDecorate, c->ty_probe_arr, Dec_ArrayStride, 4u);
+    emit_op2(wb, OpDecorate, c->ty_probe_struct, Dec_Block);
+    emit_op4(wb, OpMemberDecorate, c->ty_probe_struct, 0u, Dec_Offset, 0u);
+}
+
+/* Emit a center-pixel gated store into probe_gpu_addr[is_oog ? 0 : 1] = 1u.
+ * Runs only on ~10-20 pixels per rendered eye so GPU bandwidth impact is negligible. */
+static void emit_probe_write(word_buf_t *wb, const spv_ctx_t *ctx, const fresh_consts_t *c,
+                             uint32_t *next_id, uint32_t uv_id, uint32_t is_oog_id) {
+    uint32_t uvx = alloc_id(next_id), uvy = alloc_id(next_id);
+    uint32_t dx_raw = alloc_id(next_id), dx = alloc_id(next_id), x_ok = alloc_id(next_id);
+    uint32_t dy1_raw = alloc_id(next_id), dy1 = alloc_id(next_id), y1_ok = alloc_id(next_id);
+    uint32_t dy2_raw = alloc_id(next_id), dy2 = alloc_id(next_id), y2_ok = alloc_id(next_id);
+    uint32_t y_ok = alloc_id(next_id), do_probe = alloc_id(next_id);
+    uint32_t write_lbl = alloc_id(next_id), done_lbl = alloc_id(next_id);
+
+    emit_op4(wb, OpCompositeExtract, ctx->ty_float, uvx, uv_id, 0u);
+    emit_op4(wb, OpCompositeExtract, ctx->ty_float, uvy, uv_id, 1u);
+    emit_op4(wb, OpFSub, ctx->ty_float, dx_raw, uvx, c->f_0p5);
+    emit_op5(wb, OpExtInst, ctx->ty_float, dx, ctx->glsl_ext_id, GLSL_FAbs, dx_raw);
+    emit_op4(wb, OpFOrdLessThan, ctx->ty_bool, x_ok, dx, c->f_0p005);
+
+    emit_op4(wb, OpFSub, ctx->ty_float, dy1_raw, uvy, c->f_0p125);
+    emit_op5(wb, OpExtInst, ctx->ty_float, dy1, ctx->glsl_ext_id, GLSL_FAbs, dy1_raw);
+    emit_op4(wb, OpFOrdLessThan, ctx->ty_bool, y1_ok, dy1, c->f_0p002);
+
+    emit_op4(wb, OpFSub, ctx->ty_float, dy2_raw, uvy, c->f_0p5);
+    emit_op5(wb, OpExtInst, ctx->ty_float, dy2, ctx->glsl_ext_id, GLSL_FAbs, dy2_raw);
+    emit_op4(wb, OpFOrdLessThan, ctx->ty_bool, y2_ok, dy2, c->f_0p002);
+
+    emit_op4(wb, OpLogicalOr, ctx->ty_bool, y_ok, y1_ok, y2_ok);
+    emit_op4(wb, OpLogicalAnd, ctx->ty_bool, do_probe, x_ok, y_ok);
+
+    emit_op2(wb, OpSelectionMerge, done_lbl, 0u);
+    emit_op3(wb, OpBranchConditional, do_probe, write_lbl, done_lbl);
+
+    emit_op1(wb, OpLabel, write_lbl);
+    uint32_t base_ptr = alloc_id(next_id);
+    uint32_t slot_idx = alloc_id(next_id);
+    uint32_t elem_ptr = alloc_id(next_id);
+    emit_op3(wb, OpBitcast, c->ty_probe_ptr_struct, base_ptr, c->v2u_addr);
+    emit_op5(wb, OpSelect, ctx->ty_int, slot_idx, is_oog_id, c->i_0, c->i_1);
+    emit_op5(wb, OpAccessChain, c->ty_probe_ptr_uint, elem_ptr, base_ptr, c->i_0, slot_idx);
+    emit_op4(wb, OpStore, elem_ptr, c->u_1, MemAccess_Aligned, 4u);
+    emit_op1(wb, OpBranch, done_lbl);
+
+    emit_op1(wb, OpLabel, done_lbl);
 }
 
 /* Emit raw unclamped B_srgb = Y + 1.8556 * (U - 0.501960814) where sample.g=Y, sample.b=U */
@@ -910,6 +1016,23 @@ passtrue_spv_status_t passtrue_patch_spirv(
     char *reason_buf,
     size_t reason_buf_size
 ) {
+    return passtrue_patch_spirv_ex(
+        in_words, in_word_count, 0,
+        out_words, out_word_count, out_kind,
+        reason_buf, reason_buf_size
+    );
+}
+
+passtrue_spv_status_t passtrue_patch_spirv_ex(
+    const uint32_t *in_words,
+    size_t in_word_count,
+    uint64_t probe_gpu_addr,
+    uint32_t **out_words,
+    size_t *out_word_count,
+    passtrue_shader_kind_t *out_kind,
+    char *reason_buf,
+    size_t reason_buf_size
+) {
     if (out_words) *out_words = NULL;
     if (out_word_count) *out_word_count = 0;
     if (out_kind) *out_kind = PASSTRUE_SHADER_NONE;
@@ -931,8 +1054,11 @@ passtrue_spv_status_t passtrue_patch_spirv(
     ctx.words = in_words;
     ctx.word_count = in_word_count;
     ctx.bound = bound;
+    ctx.last_cap_idx = (size_t)-1;
+    ctx.first_type_idx = (size_t)-1;
     ctx.first_func_idx = (size_t)-1;
     ctx.fsharp_magic_after_idx = (size_t)-1;
+    ctx.probe_gpu_addr = probe_gpu_addr;
 
     if (!parse_instructions(in_words, in_word_count, &ctx.insts, &ctx.inst_count)) {
         set_reason(reason_buf, reason_buf_size, "malformed SPIR-V instruction stream");
@@ -956,13 +1082,26 @@ passtrue_spv_status_t passtrue_patch_spirv(
         if (op == OpFunction && ctx.first_func_idx == (size_t)-1) {
             ctx.first_func_idx = i;
         }
+        if (ctx.first_type_idx == (size_t)-1 &&
+            ((op >= OpTypeVoid && op <= OpTypeFunction) ||
+             (op >= OpConstantTrue && op <= OpConstantNull) ||
+             op == OpVariable)) {
+            ctx.first_type_idx = i;
+        }
         if (op == OpSwitch) {
             switch_count++;
         }
 
         switch (op) {
         case OpCapability:
+            ctx.last_cap_idx = i;
             if (wc >= 2 && w[1] == Cap_ImageQuery) ctx.has_image_query = true;
+            if (wc >= 2 && w[1] == Cap_PhysicalStorageBufferAddresses) ctx.has_psb_cap = true;
+            break;
+        case OpExtension:
+            if (wc >= 2 && strcmp((const char *)&w[1], "SPV_KHR_physical_storage_buffer") == 0) {
+                ctx.has_psb_ext = true;
+            }
             break;
         case OpExtInstImport:
             if (wc >= 3 && strcmp((const char *)&w[2], "GLSL.std.450") == 0) {
@@ -1371,6 +1510,27 @@ passtrue_spv_status_t passtrue_patch_spirv(
             fc.i_0 = alloc_id(&next_id);
             fc.need_i_0 = true;
         }
+        if (ctx.probe_gpu_addr != 0) {
+            if (ctx.last_cap_idx == (size_t)-1 || ctx.first_type_idx == (size_t)-1) {
+                ctx.probe_gpu_addr = 0;
+            } else {
+                fc.u_1 = alloc_id(&next_id);
+                fc.u_2 = alloc_id(&next_id);
+                fc.i_1 = alloc_id(&next_id);
+                fc.u_addr_lo = alloc_id(&next_id);
+                fc.u_addr_hi = alloc_id(&next_id);
+                fc.v2u_addr = alloc_id(&next_id);
+                fc.ty_probe_arr = alloc_id(&next_id);
+                fc.ty_probe_struct = alloc_id(&next_id);
+                fc.ty_probe_ptr_struct = alloc_id(&next_id);
+                fc.ty_probe_ptr_uint = alloc_id(&next_id);
+                fc.f_0p125 = alloc_id(&next_id);
+                fc.f_0p005 = alloc_id(&next_id);
+                fc.f_0p002 = alloc_id(&next_id);
+            }
+        }
+    } else {
+        ctx.probe_gpu_addr = 0;
     }
 
     for (size_t s = 0; s < ctx.site_count; s++) {
@@ -1384,7 +1544,12 @@ passtrue_spv_status_t passtrue_patch_spirv(
     wb_init(&wb, in_word_count + 1024);
     wb_push_slice(&wb, in_words, 5); /* header; bound updated at end */
 
+    const bool emit_probe = (detected_kind == PASSTRUE_SHADER_DISTORT_CK && ctx.probe_gpu_addr != 0);
+
     for (size_t i = 0; i < ctx.inst_count; i++) {
+        if (emit_probe && i == ctx.first_type_idx) {
+            emit_probe_decorations(&wb, &fc);
+        }
         /* Insert fresh constants immediately before the first OpFunction */
         if (i == ctx.first_func_idx) {
             emit_fresh_constants(&wb, &ctx, &fc, detected_kind == PASSTRUE_SHADER_DISTORT_CK);
@@ -1392,6 +1557,11 @@ passtrue_spv_status_t passtrue_patch_spirv(
 
         const uint32_t *w = in_words + ctx.insts[i].word_off;
         uint16_t wc = ctx.insts[i].wc;
+
+        if (emit_probe && ctx.insts[i].op == OpMemoryModel && wc == 3) {
+            emit_op2(&wb, OpMemoryModel, AddrModel_PhysicalStorageBuffer64, w[2]);
+            continue;
+        }
 
         /* Check if this instruction is a rewrite point for any matched site */
         bool handled = false;
@@ -1411,6 +1581,9 @@ passtrue_spv_status_t passtrue_patch_spirv(
                 if (i == st->ck_active_label_idx) {
                     emit_op1(&wb, OpLabel, st->dispatch_lbl);
                     uint32_t is_oog = emit_magic_check(&wb, &ctx, &fc, &next_id, st->img_id);
+                    if (emit_probe && s == 0) {
+                        emit_probe_write(&wb, &ctx, &fc, &next_id, st->uv_id, is_oog);
+                    }
                     emit_op2(&wb, OpSelectionMerge, st->ck_active_lbl, 0u);
                     emit_op3(&wb, OpBranchConditional, is_oog, st->oog_lbl, st->ck_active_lbl);
                     emit_distort_oog_block(&wb, &ctx, &fc, &next_id, st);
@@ -1466,6 +1639,15 @@ passtrue_spv_status_t passtrue_patch_spirv(
 
         if (!handled) {
             wb_push_slice(&wb, w, wc);
+        }
+
+        if (emit_probe && i == ctx.last_cap_idx) {
+            if (!ctx.has_psb_cap) {
+                emit_op1(&wb, OpCapability, Cap_PhysicalStorageBufferAddresses);
+            }
+            if (!ctx.has_psb_ext) {
+                emit_probe_extension(&wb);
+            }
         }
 
         /* For fsharp_ck, emit the single dominating magic check + +/-4px edge probes right after sample0 */

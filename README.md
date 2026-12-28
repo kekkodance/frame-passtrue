@@ -4,45 +4,41 @@
     frame-passtrue
   </h1>
 </div>
-<img width="1078" alt="Simulated desktop colors with SteamVR's green key and with frame-passtrue" src="assets/comparison.svg" />
+
+<img width="1078" alt="Desktop colors with SteamVR's green key and with PassTrue" src="assets/comparison.svg" />
+
 
 Fixes washed-out greens on your **Steam Frame** when viewing your PC desktop in **passthrough** over Steam Link VR.
 
 - **Full-color desktop**: keeps greens in your wallpaper, games and taskbar icons intact without making them transparent
 - **Cleaner window edges**: keeps nearby icons from bleeding color into the taskbar as you move away from the desktop
 - **Automatic switching**: falls back to SteamVR's default passthrough when you connect to a PC without `frame-passtrue`
-- **No root required**: installs in your home folder on the Frame and leaves Valve's original files untouched on both devices
+- **Non-destructive**: leaves Valve's original files untouched on both devices
 
 > [!WARNING]
 > Install `frame-passtrue` on **both** your Steam Frame and your **Windows PC**, in that order. The PC uses a special color to mark transparent areas. Without the matching headset component, you may see red instead of passthrough.
 
-## Install
+## Install with Cornice
 
 ### Steam Frame
 
-Disconnect from your PC, open **Konsole** on your Steam Frame, and type in:
+Disconnect from your PC, open **Konsole** on your Steam Frame, and run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kekkodance/frame-passtrue/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/kekkodance/cornice/main/install.sh | sh -s -- --enable passtrue
 ```
 
-SteamVR will restart if it's running. If it's stopped, start it and run `~/.local/share/frame-passtrue/status.sh`. Check for **layer LOADED** before continuing. You don't need `sudo` or any build tools.
+This installs [Cornice](https://github.com/kekkodance/cornice) with **PassTrue** already enabled.
 
 ### Windows PC
 
-Close **SteamVR**, open **PowerShell** on your PC, and type in:
+Close **SteamVR**, open **PowerShell** on your PC, and run:
 
 ```powershell
-irm https://raw.githubusercontent.com/kekkodance/frame-passtrue/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/kekkodance/cornice/main/install-passtrue-pc.ps1 | iex
 ```
 
-Then in the headset, connect to your PC through **Steam Link**, enable **passthrough** and open your desktop.
-
-To update, run both commands again in the same order.
-
-To check the Windows installation while connected, run `powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\frame-passtrue\status.ps1"`. Both processes should show `patched_count` above zero and `fallback_count=0`.
-
-If you see red instead of passthrough, close SteamVR on your PC and run `powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\frame-passtrue\toggle.ps1" off`. Restart SteamVR. Use `on` to re-enable it after checking both installations.
+Then in the headset, connect to your PC through **Steam Link**, enable **passthrough**, and open your desktop. You can toggle **PassTrue** or check for updates anytime in **Settings -> Cornice**.
 
 ## How does it work?
 
@@ -59,42 +55,18 @@ More details on the [original issue and how the color conversion works](docs/ROO
 
 ## Uninstall
 
-Close **SteamVR**, open **PowerShell** on your PC, and type in:
+Close **SteamVR**, open **PowerShell** on your PC, and run:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\frame-passtrue\uninstall.ps1"
 ```
 
-Then open **Konsole** on your Steam Frame, and type in:
+On your Steam Frame, toggle **PassTrue** off in **Settings -> Cornice**, or remove Cornice completely from **Konsole**:
 
 ```sh
-~/.local/share/frame-passtrue/uninstall.sh
+curl -fsSL https://raw.githubusercontent.com/kekkodance/cornice/main/uninstall.sh | sh
 ```
 
-## Development
-
-[GitHub Actions](.github/workflows/ci.yml) builds and tests both components on pull requests and pushes to `main`. Once both pass on `main`, the installers pick up the new packages from the `builds` branch.
-
-To build locally:
-
-```sh
-# On aarch64 Linux with Vulkan headers (or x86_64 Linux with gcc-aarch64-linux-gnu):
-make -C frame
-
-# Test without SteamVR (requires SPIR-V Tools, Python 3, NumPy and FFmpeg):
-make -C frame test-ci
-```
-
-```powershell
-# On Windows with Visual Studio 2022, the Windows SDK and SteamVR:
-.\pc\build.ps1
-
-# Run pixel regression tests with Python 3 (add -Nvenc on NVIDIA GPUs):
-.\pc\test-pixels.ps1 -Setup
-
-# Package both builds in release/:
-python tools/package.py
-```
 
 ## License
 

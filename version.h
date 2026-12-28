@@ -1,6 +1,6 @@
-#define PASSTRUE_VERSION_STR "0.1.1"
-#define PASSTRUE_FILE_VERSION 0,1,1,0
-#define PASSTRUE_FILE_VERSION_STR "0.1.1.0"
+#define PASSTRUE_VERSION_STR "0.1.2"
+#define PASSTRUE_FILE_VERSION 0,1,2,0
+#define PASSTRUE_FILE_VERSION_STR "0.1.2.0"
 
 /* Numeric Windows file versions are independent of rolling build identity. */
 #ifndef PASSTRUE_COMMIT

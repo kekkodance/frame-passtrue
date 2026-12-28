@@ -45,8 +45,12 @@ static inline void *dispatch_key(const void *obj) {
 typedef struct inst_entry {
     struct inst_entry *next;
     void *key;
+    uint32_t api_version;
     PFN_vkGetInstanceProcAddr get_instance_proc_addr;
     PFN_vkDestroyInstance destroy_instance;
+    PFN_vkGetPhysicalDeviceFeatures2 get_phys_features2;
+    PFN_vkGetPhysicalDeviceMemoryProperties get_phys_mem_props;
+    PFN_vkEnumerateDeviceExtensionProperties enum_dev_exts;
 } inst_entry_t;
 
 typedef struct patched_module {
@@ -58,11 +62,20 @@ typedef struct dev_entry {
     struct dev_entry *next;
     patched_module_t *modules;
     void *key;
+    VkDevice device_handle;
     PFN_vkGetDeviceProcAddr get_device_proc_addr;
     PFN_vkDestroyDevice destroy_device;
     PFN_vkCreateShaderModule create_shader_module;
     PFN_vkDestroyShaderModule destroy_shader_module;
     PFN_vkCreateGraphicsPipelines create_graphics_pipelines;
+    /* Optional 64-byte PhysicalStorageBuffer probe for PC-fix presence detection */
+    PFN_vkDestroyBuffer destroy_buffer;
+    PFN_vkFreeMemory free_memory;
+    PFN_vkUnmapMemory unmap_memory;
+    VkBuffer probe_buf;
+    VkDeviceMemory probe_mem;
+    volatile uint32_t *probe_mapped;
+    uint64_t probe_gpu_addr;
 } dev_entry_t;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -72,9 +85,13 @@ static dev_entry_t *g_devs;
 static pthread_once_t g_role_once = PTHREAD_ONCE_INIT;
 static bool g_is_vrcompositor = false;
 
+static pthread_once_t g_probe_thread_once = PTHREAD_ONCE_INIT;
+
 static uint32_t g_distort_patched = 0;
 static uint32_t g_fsharp_patched = 0;
 static uint32_t g_fallback_count = 0;
+static char g_pc_status[16] = "idle";
+static uint32_t g_missing_streak = 0;
 static char g_last_note[160] = "initialized";
 
 static void init_role(void) {
@@ -130,6 +147,7 @@ static void write_runtime_state_locked(void) {
             "distort_ck_patched=%u\n"
             "fsharp_ck_patched=%u\n"
             "fallback_count=%u\n"
+            "pc_status=%s\n"
             "last_note=%s\n",
             PASSTRUE_BUILD_STR,
             (int)getpid(),
@@ -137,9 +155,54 @@ static void write_runtime_state_locked(void) {
             g_distort_patched,
             g_fsharp_patched,
             g_fallback_count,
+            g_pc_status,
             g_last_note);
     fclose(f);
     (void)rename(tmp_path, final_path);
+}
+
+static void *probe_monitor_main(void *arg) {
+    (void)arg;
+    struct timespec ts = { .tv_sec = 1, .tv_nsec = 0 };
+    for (;;) {
+        nanosleep(&ts, NULL);
+        pthread_mutex_lock(&g_lock);
+        uint32_t seen_oog = 0;
+        uint32_t seen_stock = 0;
+        for (dev_entry_t *d = g_devs; d; d = d->next) {
+            if (!d->probe_mapped) continue;
+            seen_oog |= __atomic_exchange_n(&d->probe_mapped[0], 0u, __ATOMIC_ACQ_REL);
+            seen_stock |= __atomic_exchange_n(&d->probe_mapped[1], 0u, __ATOMIC_ACQ_REL);
+        }
+        const char *next_status = g_pc_status;
+        if (seen_oog) {
+            g_missing_streak = 0;
+            next_status = "active";
+        } else if (seen_stock) {
+            if (g_missing_streak < 100u) g_missing_streak++;
+            if (g_missing_streak >= 2u) {
+                next_status = "missing";
+            }
+        } else {
+            g_missing_streak = 0;
+            next_status = "idle";
+        }
+        if (strcmp(next_status, g_pc_status) != 0) {
+            snprintf(g_pc_status, sizeof(g_pc_status), "%s", next_status);
+            write_runtime_state_locked();
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+    return NULL;
+}
+
+static void start_probe_monitor_once(void) {
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    (void)pthread_create(&th, &attr, probe_monitor_main, NULL);
+    pthread_attr_destroy(&attr);
 }
 
 static inst_entry_t *find_inst_locked(void *key) {
@@ -203,9 +266,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL passtrue_CreateShaderModule(
     VkShaderModule *pShaderModule
 ) {
     PFN_vkCreateShaderModule next_fn = NULL;
+    uint64_t probe_addr = 0;
     pthread_mutex_lock(&g_lock);
     dev_entry_t *de = find_dev_locked(dispatch_key(device));
-    if (de) next_fn = de->create_shader_module;
+    if (de) {
+        next_fn = de->create_shader_module;
+        probe_addr = de->probe_gpu_addr;
+    }
     pthread_mutex_unlock(&g_lock);
 
     if (!next_fn) return VK_ERROR_INITIALIZATION_FAILED;
@@ -220,9 +287,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL passtrue_CreateShaderModule(
     passtrue_shader_kind_t kind = PASSTRUE_SHADER_NONE;
     char reason[128] = {0};
 
-    passtrue_spv_status_t st = passtrue_patch_spirv(
+    passtrue_spv_status_t st = passtrue_patch_spirv_ex(
         pCreateInfo->pCode,
         pCreateInfo->codeSize / 4,
+        probe_addr,
         &patched_words,
         &patched_count,
         &kind,
@@ -248,6 +316,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL passtrue_CreateShaderModule(
         VkResult res = next_fn(device, &mod_ci, pAllocator, pShaderModule);
         free(patched_words);
 
+        /* If driver rejected the probe-instrumented shader, retry cleanly without probe. */
+        bool used_probe = (probe_addr != 0 && kind == PASSTRUE_SHADER_DISTORT_CK);
+        if (res != VK_SUCCESS && used_probe) {
+            uint32_t *plain_words = NULL;
+            size_t plain_count = 0;
+            passtrue_spv_status_t pst = passtrue_patch_spirv_ex(
+                pCreateInfo->pCode,
+                pCreateInfo->codeSize / 4,
+                0,
+                &plain_words,
+                &plain_count,
+                &kind,
+                reason,
+                sizeof(reason)
+            );
+            if (pst == PASSTRUE_SPV_PATCHED && plain_words && plain_count >= 5) {
+                mod_ci.pCode = plain_words;
+                mod_ci.codeSize = plain_count * sizeof(uint32_t);
+                res = next_fn(device, &mod_ci, pAllocator, pShaderModule);
+                patched_count = plain_count;
+                used_probe = false;
+            }
+            free(plain_words);
+        }
+
         if (res == VK_SUCCESS) {
             pthread_mutex_lock(&g_lock);
             tracked->handle = *pShaderModule;
@@ -258,8 +351,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL passtrue_CreateShaderModule(
             snprintf(g_last_note, sizeof(g_last_note), "%s", reason);
             write_runtime_state_locked();
             pthread_mutex_unlock(&g_lock);
-            fprintf(stderr, "[frame-passtrue] %s (words %zu -> %zu)\n",
-                    reason, pCreateInfo->codeSize / 4, patched_count);
+            if (used_probe) {
+                pthread_once(&g_probe_thread_once, start_probe_monitor_once);
+            }
+            fprintf(stderr, "[frame-passtrue] %s (words %zu -> %zu%s)\n",
+                    reason, pCreateInfo->codeSize / 4, patched_count,
+                    used_probe ? ", probe" : "");
             return VK_SUCCESS;
         }
 
@@ -411,8 +508,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL passtrue_CreateInstance(
     VkResult res = next_ci(pCreateInfo, pAllocator, pInstance);
     if (res != VK_SUCCESS) { free(slot); return res; }
     slot->key = dispatch_key(*pInstance);
+    slot->api_version = (pCreateInfo && pCreateInfo->pApplicationInfo &&
+                         pCreateInfo->pApplicationInfo->apiVersion)
+                            ? pCreateInfo->pApplicationInfo->apiVersion
+                            : VK_API_VERSION_1_0;
     slot->get_instance_proc_addr = next_gipa;
     slot->destroy_instance = (PFN_vkDestroyInstance)next_gipa(*pInstance, "vkDestroyInstance");
+    slot->get_phys_features2 = (PFN_vkGetPhysicalDeviceFeatures2)next_gipa(*pInstance, "vkGetPhysicalDeviceFeatures2");
+    if (!slot->get_phys_features2) {
+        slot->get_phys_features2 = (PFN_vkGetPhysicalDeviceFeatures2)next_gipa(*pInstance, "vkGetPhysicalDeviceFeatures2KHR");
+    }
+    slot->get_phys_mem_props = (PFN_vkGetPhysicalDeviceMemoryProperties)next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties");
+    slot->enum_dev_exts = (PFN_vkEnumerateDeviceExtensionProperties)next_gipa(*pInstance, "vkEnumerateDeviceExtensionProperties");
     pthread_mutex_lock(&g_lock);
     slot->next = g_insts;
     g_insts = slot;
@@ -443,6 +550,149 @@ static VKAPI_ATTR void VKAPI_CALL passtrue_DestroyInstance(
     if (next_di) next_di(instance, pAllocator);
 }
 
+static bool phys_device_supports_bda(const inst_entry_t *inst, VkPhysicalDevice phys, bool *out_needs_ext) {
+    *out_needs_ext = false;
+    if (!inst || phys == VK_NULL_HANDLE || !inst->get_phys_features2 || !inst->get_phys_mem_props) {
+        return false;
+    }
+    if (inst->api_version < VK_API_VERSION_1_2) {
+        if (!inst->enum_dev_exts) return false;
+        uint32_t count = 0;
+        if (inst->enum_dev_exts(phys, NULL, &count, NULL) != VK_SUCCESS || count == 0) {
+            return false;
+        }
+        VkExtensionProperties *exts = calloc(count, sizeof(*exts));
+        if (!exts) return false;
+        bool has_khr = false;
+        if (inst->enum_dev_exts(phys, NULL, &count, exts) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < count; i++) {
+                if (strcmp(exts[i].extensionName, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0) {
+                    has_khr = true;
+                    break;
+                }
+            }
+        }
+        free(exts);
+        if (!has_khr) return false;
+        *out_needs_ext = true;
+    }
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+    };
+    VkPhysicalDeviceFeatures2 f2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = &bda,
+    };
+    inst->get_phys_features2(phys, &f2);
+    return bda.bufferDeviceAddress == VK_TRUE;
+}
+
+static void init_probe_buffer(
+    const inst_entry_t *inst,
+    VkPhysicalDevice phys,
+    VkDevice dev,
+    PFN_vkGetDeviceProcAddr next_gdpa,
+    dev_entry_t *slot
+) {
+    PFN_vkCreateBuffer create_buf = (PFN_vkCreateBuffer)next_gdpa(dev, "vkCreateBuffer");
+    PFN_vkDestroyBuffer destroy_buf = (PFN_vkDestroyBuffer)next_gdpa(dev, "vkDestroyBuffer");
+    PFN_vkGetBufferMemoryRequirements get_reqs = (PFN_vkGetBufferMemoryRequirements)next_gdpa(dev, "vkGetBufferMemoryRequirements");
+    PFN_vkAllocateMemory alloc_mem = (PFN_vkAllocateMemory)next_gdpa(dev, "vkAllocateMemory");
+    PFN_vkFreeMemory free_mem = (PFN_vkFreeMemory)next_gdpa(dev, "vkFreeMemory");
+    PFN_vkBindBufferMemory bind_mem = (PFN_vkBindBufferMemory)next_gdpa(dev, "vkBindBufferMemory");
+    PFN_vkMapMemory map_mem = (PFN_vkMapMemory)next_gdpa(dev, "vkMapMemory");
+    PFN_vkUnmapMemory unmap_mem = (PFN_vkUnmapMemory)next_gdpa(dev, "vkUnmapMemory");
+    PFN_vkGetBufferDeviceAddress get_bda = (PFN_vkGetBufferDeviceAddress)next_gdpa(dev, "vkGetBufferDeviceAddress");
+    if (!get_bda) {
+        get_bda = (PFN_vkGetBufferDeviceAddress)next_gdpa(dev, "vkGetBufferDeviceAddressKHR");
+    }
+    if (!create_buf || !destroy_buf || !get_reqs || !alloc_mem || !free_mem ||
+        !bind_mem || !map_mem || !unmap_mem || !get_bda || !inst->get_phys_mem_props) {
+        return;
+    }
+
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 64,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (create_buf(dev, &bci, NULL, &buf) != VK_SUCCESS) {
+        return;
+    }
+
+    VkMemoryRequirements reqs;
+    memset(&reqs, 0, sizeof(reqs));
+    get_reqs(dev, buf, &reqs);
+
+    VkPhysicalDeviceMemoryProperties mprops;
+    memset(&mprops, 0, sizeof(mprops));
+    inst->get_phys_mem_props(phys, &mprops);
+
+    uint32_t want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t mem_idx = UINT32_MAX;
+    for (uint32_t i = 0; i < mprops.memoryTypeCount; i++) {
+        if ((reqs.memoryTypeBits & (1u << i)) &&
+            (mprops.memoryTypes[i].propertyFlags & want) == want) {
+            mem_idx = i;
+            break;
+        }
+    }
+    if (mem_idx == UINT32_MAX) {
+        destroy_buf(dev, buf, NULL);
+        return;
+    }
+
+    VkMemoryAllocateFlagsInfo flags_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+    };
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &flags_info,
+        .allocationSize = reqs.size,
+        .memoryTypeIndex = mem_idx,
+    };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (alloc_mem(dev, &mai, NULL, &mem) != VK_SUCCESS) {
+        destroy_buf(dev, buf, NULL);
+        return;
+    }
+    if (bind_mem(dev, buf, mem, 0) != VK_SUCCESS) {
+        free_mem(dev, mem, NULL);
+        destroy_buf(dev, buf, NULL);
+        return;
+    }
+    void *mapped = NULL;
+    if (map_mem(dev, mem, 0, 64, 0, &mapped) != VK_SUCCESS || !mapped) {
+        free_mem(dev, mem, NULL);
+        destroy_buf(dev, buf, NULL);
+        return;
+    }
+    memset(mapped, 0, 64);
+
+    VkBufferDeviceAddressInfo bdai = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+        .buffer = buf,
+    };
+    uint64_t addr = (uint64_t)get_bda(dev, &bdai);
+    if (addr == 0) {
+        unmap_mem(dev, mem);
+        free_mem(dev, mem, NULL);
+        destroy_buf(dev, buf, NULL);
+        return;
+    }
+
+    slot->destroy_buffer = destroy_buf;
+    slot->free_memory = free_mem;
+    slot->unmap_memory = unmap_mem;
+    slot->probe_buf = buf;
+    slot->probe_mem = mem;
+    slot->probe_mapped = (volatile uint32_t *)mapped;
+    slot->probe_gpu_addr = addr;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL passtrue_CreateDevice(
     VkPhysicalDevice physicalDevice,
     const VkDeviceCreateInfo *pCreateInfo,
@@ -461,14 +711,104 @@ static VKAPI_ATTR VkResult VKAPI_CALL passtrue_CreateDevice(
 
     dev_entry_t *slot = calloc(1, sizeof(*slot));
     if (!slot) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    VkResult res = next_cd(physicalDevice, pCreateInfo, pAllocator, pDevice);
+
+    inst_entry_t inst_copy = {0};
+    bool have_inst = false;
+    if (physicalDevice != VK_NULL_HANDLE && check_is_vrcompositor()) {
+        pthread_mutex_lock(&g_lock);
+        inst_entry_t *ie = find_inst_locked(dispatch_key(physicalDevice));
+        if (ie) {
+            inst_copy = *ie;
+            have_inst = true;
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    bool bda_enabled = false;
+    bool modified_ci = false;
+    VkDeviceCreateInfo mod_ci = *pCreateInfo;
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+        .bufferDeviceAddress = VK_TRUE,
+    };
+    const char **ext_list = NULL;
+
+    if (have_inst) {
+        bool needs_ext = false;
+        if (phys_device_supports_bda(&inst_copy, physicalDevice, &needs_ext)) {
+            bool has_v12 = false;
+            bool has_bda_struct = false;
+            bool already_enabled = false;
+            for (const VkBaseInStructure *s = (const VkBaseInStructure *)pCreateInfo->pNext;
+                 s; s = s->pNext) {
+                if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
+                    has_v12 = true;
+                    if (((const VkPhysicalDeviceVulkan12Features *)s)->bufferDeviceAddress == VK_TRUE) {
+                        already_enabled = true;
+                    }
+                } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES) {
+                    has_bda_struct = true;
+                    if (((const VkPhysicalDeviceBufferDeviceAddressFeatures *)s)->bufferDeviceAddress == VK_TRUE) {
+                        already_enabled = true;
+                    }
+                }
+            }
+            if (already_enabled) {
+                bda_enabled = true;
+            } else if (!has_v12 && !has_bda_struct) {
+                bda_feat.pNext = (void *)mod_ci.pNext;
+                mod_ci.pNext = &bda_feat;
+                bda_enabled = true;
+                modified_ci = true;
+            }
+            if (bda_enabled && needs_ext) {
+                bool has_ext = false;
+                for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; i++) {
+                    if (strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                               VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0) {
+                        has_ext = true;
+                        break;
+                    }
+                }
+                if (!has_ext) {
+                    ext_list = malloc((size_t)(pCreateInfo->enabledExtensionCount + 1) * sizeof(const char *));
+                    if (ext_list) {
+                        if (pCreateInfo->enabledExtensionCount > 0) {
+                            memcpy(ext_list, pCreateInfo->ppEnabledExtensionNames,
+                                   (size_t)pCreateInfo->enabledExtensionCount * sizeof(const char *));
+                        }
+                        ext_list[pCreateInfo->enabledExtensionCount] = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+                        mod_ci.enabledExtensionCount = pCreateInfo->enabledExtensionCount + 1;
+                        mod_ci.ppEnabledExtensionNames = ext_list;
+                        modified_ci = true;
+                    } else {
+                        mod_ci = *pCreateInfo;
+                        bda_enabled = false;
+                        modified_ci = false;
+                    }
+                }
+            }
+        }
+    }
+
+    VkResult res = next_cd(physicalDevice, modified_ci ? &mod_ci : pCreateInfo, pAllocator, pDevice);
+    free(ext_list);
+    if (res != VK_SUCCESS && modified_ci) {
+        /* Fail open: retry device creation completely unmodified */
+        bda_enabled = false;
+        res = next_cd(physicalDevice, pCreateInfo, pAllocator, pDevice);
+    }
     if (res != VK_SUCCESS) { free(slot); return res; }
     slot->key = dispatch_key(*pDevice);
+    slot->device_handle = *pDevice;
     slot->get_device_proc_addr = next_gdpa;
     slot->destroy_device = (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
     slot->create_shader_module = (PFN_vkCreateShaderModule)next_gdpa(*pDevice, "vkCreateShaderModule");
     slot->destroy_shader_module = (PFN_vkDestroyShaderModule)next_gdpa(*pDevice, "vkDestroyShaderModule");
     slot->create_graphics_pipelines = (PFN_vkCreateGraphicsPipelines)next_gdpa(*pDevice, "vkCreateGraphicsPipelines");
+    if (have_inst && bda_enabled) {
+        init_probe_buffer(&inst_copy, physicalDevice, *pDevice, next_gdpa, slot);
+    }
     pthread_mutex_lock(&g_lock);
     slot->next = g_devs;
     g_devs = slot;
@@ -483,17 +823,29 @@ static VKAPI_ATTR void VKAPI_CALL passtrue_DestroyDevice(
 ) {
     if (device == VK_NULL_HANDLE) return;
     PFN_vkDestroyDevice next_dd = NULL;
+    dev_entry_t *removed = NULL;
     pthread_mutex_lock(&g_lock);
     dev_entry_t **link = &g_devs;
     while (*link && (*link)->key != dispatch_key(device)) link = &(*link)->next;
     if (*link) {
-        dev_entry_t *slot = *link;
-        next_dd = slot->destroy_device;
-        *link = slot->next;
-        while (slot->modules) untrack_patched_mod_locked(slot, slot->modules->handle);
-        free(slot);
+        removed = *link;
+        next_dd = removed->destroy_device;
+        *link = removed->next;
+        while (removed->modules) untrack_patched_mod_locked(removed, removed->modules->handle);
     }
     pthread_mutex_unlock(&g_lock);
+    if (removed) {
+        if (removed->probe_mapped && removed->unmap_memory && removed->probe_mem != VK_NULL_HANDLE) {
+            removed->unmap_memory(device, removed->probe_mem);
+        }
+        if (removed->probe_mem != VK_NULL_HANDLE && removed->free_memory) {
+            removed->free_memory(device, removed->probe_mem, NULL);
+        }
+        if (removed->probe_buf != VK_NULL_HANDLE && removed->destroy_buffer) {
+            removed->destroy_buffer(device, removed->probe_buf, NULL);
+        }
+        free(removed);
+    }
     if (next_dd) next_dd(device, pAllocator);
 }
 

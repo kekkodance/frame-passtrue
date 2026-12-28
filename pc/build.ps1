@@ -8,7 +8,7 @@ $testArgs = if ($CI) { "--warp" } else { $SteamVRPath }
 $PcDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $commit = 'local'
 if (Get-Command git -ErrorAction SilentlyContinue) {
-    $revision = git -C $PcDir rev-parse --short=12 HEAD 2>$null
+    $revision = git -C $PcDir rev-parse --verify --quiet --short=12 HEAD 2>$null
     if ($LASTEXITCODE -eq 0 -and $revision -match '^[0-9a-f]{12,40}$') { $commit = $revision }
 }
 $SrcDir = Join-Path $PcDir "src"

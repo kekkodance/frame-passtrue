@@ -46,6 +46,23 @@ passtrue_spv_status_t passtrue_patch_spirv(
     size_t reason_buf_size
 );
 
+/*
+ * Same as passtrue_patch_spirv, with an optional 64-bit Vulkan
+ * PhysicalStorageBuffer GPU address for runtime PC-fix presence probing.
+ * When probe_gpu_addr != 0, distort_ck writes 1u to word[0] when the PC magic
+ * block is detected or 1u to word[1] when chroma-key is active without it.
+ */
+passtrue_spv_status_t passtrue_patch_spirv_ex(
+    const uint32_t *in_words,
+    size_t in_word_count,
+    uint64_t probe_gpu_addr,
+    uint32_t **out_words,
+    size_t *out_word_count,
+    passtrue_shader_kind_t *out_kind,
+    char *reason_buf,
+    size_t reason_buf_size
+);
+
 /* Lightweight structural validator for emitted SPIR-V word stream. */
 int passtrue_validate_spirv_basic(const uint32_t *words, size_t word_count);
 

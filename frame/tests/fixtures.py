@@ -132,6 +132,9 @@ if __name__ == "__main__":
     }.items():
         path = out / (name + ".spv")
         code = HEADER + body + "OpReturn\nOpFunctionEnd\n"
-        subprocess.run(["spirv-as", "--target-env", "spv1.0", "-o", path],
-                       input=code.encode("ascii"), check=True)
+        # Older SPIRV-Tools builds require an explicit input filename.
+        source = path.with_suffix(".spvasm")
+        source.write_text(code, encoding="ascii")
+        subprocess.run(["spirv-as", "--target-env", "spv1.0", "-o", path, source],
+                       check=True)
         subprocess.run(["spirv-val", "--target-env", "vulkan1.3", path], check=True)
