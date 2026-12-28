@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1078" height="284" viewBox="0 0 1078 284">
+  <title>SteamVR green key compared with frame-passtrue</title>
+  <desc>Calculated swatches before video compression. Five shades of green become muted in the top row. Blue and red are unchanged.</desc>
+  <!-- See docs/ROOT_CAUSE.md §1. Apply the 0.151 linear key-strength limit
+       to the bottom row in linear RGB, then convert the result back to sRGB. -->
+  <rect width="1078" height="284" rx="18" fill="#171f2a"/>
+  <g font-family="Segoe UI,Arial,sans-serif" fill="#fff">
+    <g font-size="24" font-weight="600">
+      <text x="32" y="86">SteamVR</text>
+      <text x="32" y="190">frame-passtrue</text>
+    </g>
+    <text x="32" y="257" fill="#a8bacd" font-size="18">Simulated desktop colors before compression · SteamVR Protect Content · Green key</text>
+  </g>
+  <g transform="translate(234 32)">
+    <rect width="108" height="90" rx="8" fill="#DFF2C4"/>
+    <rect x="117" width="108" height="90" rx="8" fill="#C8DDC1"/>
+    <rect x="234" width="108" height="90" rx="8" fill="#CDE2CD"/>
+    <rect x="351" width="108" height="90" rx="8" fill="#93B18F"/>
+    <rect x="468" width="108" height="90" rx="8" fill="#B1D3BB"/>
+    <rect x="585" width="108" height="90" rx="8" fill="#1A9FFF"/>
+    <rect x="702" width="108" height="90" rx="8" fill="#FF5757"/>
+  </g>
+  <g transform="translate(234 136)">
+    <rect width="108" height="90" rx="8" fill="#C3FF00"/>
+    <rect x="117" width="108" height="90" rx="8" fill="#87F047"/>
+    <rect x="234" width="108" height="90" rx="8" fill="#00FF00"/>
+    <rect x="351" width="108" height="90" rx="8" fill="#59BF40"/>
+    <rect x="468" width="108" height="90" rx="8" fill="#00E884"/>
+    <rect x="585" width="108" height="90" rx="8" fill="#1A9FFF"/>
+    <rect x="702" width="108" height="90" rx="8" fill="#FF5757"/>
+  </g>
+</svg>

@@ -1,0 +1,9 @@
+{
+    global:
+        vkNegotiateLoaderLayerInterfaceVersion;
+        passtrue_GetInstanceProcAddr;
+        passtrue_GetDeviceProcAddr;
+        frame_passtrue_marker;
+    local:
+        *;
+};

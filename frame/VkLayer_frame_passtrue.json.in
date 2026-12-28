@@ -1,0 +1,18 @@
+{
+    "file_format_version": "1.0.0",
+    "layer": {
+        "name": "VK_LAYER_FRAME_passtrue",
+        "type": "GLOBAL",
+        "library_path": "@LIBRARY_PATH@",
+        "api_version": "1.3.207",
+        "implementation_version": "1",
+        "description": "frame-passtrue: True-color out-of-gamut YUV passthrough decoder for Steam Frame vrcompositor",
+        "functions": {
+            "vkGetInstanceProcAddr": "passtrue_GetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "passtrue_GetDeviceProcAddr"
+        },
+        "disable_environment": {
+            "DISABLE_VK_LAYER_FRAME_PASSTRUE": "1"
+        }
+    }
+}

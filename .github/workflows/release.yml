@@ -1,0 +1,86 @@
+name: Build and package
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frame:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build ARM64 Vulkan layer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev
+          for script in install.sh frame/*.sh; do sh -n "$script"; done
+          make -C frame
+          file frame/dist/*.so | grep 'ARM aarch64'
+          python3 tools/package.py frame
+          sh tools/test-frame-package.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: frame
+          path: release/frame-passtrue-frame.tar.gz
+          if-no-files-found: error
+
+  pc:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build x64 SteamVR proxy
+        shell: powershell
+        run: |
+          .\pc\build.ps1 -BuildOnly
+          python tools/package.py pc
+          if ($LASTEXITCODE) { exit 1 }
+          .\tools\test-pc-package.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pc
+          path: release/frame-passtrue-windows.zip
+          if-no-files-found: error
+
+  draft:
+    needs: [frame, pc]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+      - name: Verify tag and prepare checksums
+        run: python3 tools/package.py manifest --tag "$GITHUB_REF_NAME"
+      - name: Sign and verify the release manifest
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          test -s .github/release-signing.pub && test -n "$RELEASE_SIGNING_KEY" || {
+            echo "::error::Set up the release key as described in docs/RELEASING.md"
+            exit 1
+          }
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf -- "$tmp"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$tmp/key"
+          unset RELEASE_SIGNING_KEY
+          printf 'frame-passtrue %s\n' "$(cat .github/release-signing.pub)" > "$tmp/signers"
+          ssh-keygen -Y sign -f "$tmp/key" -n frame-passtrue-release release/SHA256SUMS.txt
+          ssh-keygen -Y verify -f "$tmp/signers" -I frame-passtrue -n frame-passtrue-release \
+            -s release/SHA256SUMS.txt.sig < release/SHA256SUMS.txt
+      - name: Create draft for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes \
+            --title "$GITHUB_REF_NAME" release/*

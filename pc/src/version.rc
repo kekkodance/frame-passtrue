@@ -1,0 +1,32 @@
+#include <winver.h>
+#include "../../version.h"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION PASSTRUE_FILE_VERSION
+ PRODUCTVERSION PASSTRUE_FILE_VERSION
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DLL
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "frame-passtrue (github.com/kekkodance/frame-passtrue)\0"
+            VALUE "FileDescription",  "frame-passtrue D3D11 Shader Proxy (Steam Frame TrueColor Passthrough)\0"
+            VALUE "FileVersion",      PASSTRUE_FILE_VERSION_STR
+            VALUE "InternalName",     "frame-passtrue-d3d11\0"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 kekkodance\0"
+            VALUE "OriginalFilename", "d3d11.dll (frame-passtrue proxy)\0"
+            VALUE "ProductName",      "frame-passtrue\0"
+            VALUE "ProductVersion",   PASSTRUE_FILE_VERSION_STR
+            VALUE "Comments",         "In-memory D3D11 pixel-shader proxy for SteamVR (vrcompositor/vrserver). Forwards all other calls to System32\\d3d11.dll.\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

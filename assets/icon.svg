@@ -1,0 +1,22 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <title>frame-passtrue</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1E2733"/>
+      <stop offset="1" stop-color="#0E141B"/>
+    </linearGradient>
+    <clipPath id="red"><circle cx="211" cy="133" r="68"/></clipPath>
+    <clipPath id="green"><circle cx="301" cy="133" r="68"/></clipPath>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <circle cx="211" cy="133" r="68" fill="#FF5656"/>
+  <circle cx="301" cy="133" r="68" fill="#59BF40"/>
+  <circle cx="301" cy="133" r="68" clip-path="url(#red)" fill="#FFE459"/>
+  <circle cx="256" cy="211" r="68" fill="#1A9FFF"/>
+  <circle cx="256" cy="211" r="68" clip-path="url(#red)" fill="#FF77D5"/>
+  <g clip-path="url(#green)">
+    <circle cx="256" cy="211" r="68" fill="#69F5EA"/>
+    <circle cx="256" cy="211" r="68" clip-path="url(#red)" fill="white"/>
+  </g>
+  <path fill="white" d="M183 246Q203 300 256 300T329 246Q354 249 380 257Q411 268 412 305L442 313V370L412 378Q409 418 370 435L337 448Q317 455 302 437Q287 416 256 416T210 437Q195 455 175 448L142 435Q103 418 100 378L70 370V313L100 305Q101 268 132 257Q158 249 183 246Z"/>
+</svg>
