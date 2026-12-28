@@ -1,7 +1,8 @@
 # Build and unit-test frame-passtrue Windows PC D3D11 shader proxy (d3d11.dll)
 # Requires Visual Studio 2022 (MSVC x64) + Windows 10/11 SDK.
-param([switch]$BuildOnly)
+param([switch]$BuildOnly, [switch]$CI)
 $ErrorActionPreference = "Stop"
+$testArgs = if ($CI) { "--warp" } else { "" }
 
 $PcDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SrcDir = Join-Path $PcDir "src"
@@ -57,7 +58,7 @@ cl /nologo /O2 /W4 /WX /external:anglebrackets /external:W0 /MT /D_CRT_SECURE_NO
     /link kernel32.lib
 if errorlevel 1 exit /b 1
 
-"$ObjDir\test_dxbc_patch.exe"
+"$ObjDir\test_dxbc_patch.exe" $testArgs
 if errorlevel 1 exit /b 1
 "@
 

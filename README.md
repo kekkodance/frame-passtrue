@@ -38,6 +38,8 @@ irm https://raw.githubusercontent.com/kekkodance/frame-passtrue/main/install.ps1
 
 Then in the headset, connect to your PC through **Steam Link**, enable **passthrough** and open your desktop.
 
+To update, run both commands again in the same order.
+
 ## How does it work?
 
 1. **[pc/src/d3d11_proxy.c](pc/src/d3d11_proxy.c)** + **[pc/src/shader_patch.c](pc/src/shader_patch.c)** → `d3d11.dll`
@@ -66,6 +68,8 @@ Then open **Konsole** on your Steam Frame, and type in:
 ```
 
 ## Development
+
+[GitHub Actions](.github/workflows/ci.yml) builds and tests both components on pull requests and pushes to `main`. Once both pass on `main`, the installers pick up the new packages from the `builds` branch.
 
 To build locally:
 

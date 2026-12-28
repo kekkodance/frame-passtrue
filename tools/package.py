@@ -1,6 +1,7 @@
 """Package only runtime files from local builds or the two CI build jobs."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
 import tarfile
@@ -42,7 +43,7 @@ def pc():
 
 def manifest():
     with (OUT / "SHA256SUMS.txt").open("w", encoding="ascii", newline="\n") as f:
-        f.write(f"# frame-passtrue v{VERSION}\n")
+        f.write(f"# frame-passtrue {os.environ.get('GITHUB_SHA', 'local')}\n")
         for name in (FRAME, PC):
             digest = hashlib.sha256((OUT / name).read_bytes()).hexdigest()
             f.write(f"{digest}  {name}\n")
@@ -51,12 +52,9 @@ def manifest():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", nargs="?", choices=("frame", "pc", "manifest", "all"), default="all")
-    parser.add_argument("--tag", help="Require a matching release tag")
     args = parser.parse_args()
-    if args.tag and args.tag != f"v{VERSION}":
-        parser.error(f"version.h expects tag v{VERSION}")
     OUT.mkdir(exist_ok=True)
     for action in (frame, pc, manifest):
         if args.target in ("all", action.__name__):
             action()
-            print(f"Packaged {action.__name__} v{VERSION} in {OUT}")
+            print(f"Packaged {action.__name__} in {OUT}")

@@ -66,7 +66,7 @@ static uint8_t *read_file(const char *path, size_t *out_sz) {
     return buf;
 }
 
-int main(int argc, char **argv) {
+static int test_steamvr(int argc, char **argv) {
     const char *steamvr = (argc >= 2) ? argv[1] : "C:\\Program Files (x86)\\Steam\\steamapps\\common\\SteamVR";
 
     struct {
@@ -172,7 +172,15 @@ int main(int argc, char **argv) {
         CHECK(tot2 >= 10 && m2 == 6 && bad2 == 0);
     }
 
-    /* Live GPU D3D11 validation of all 9 compiled patched shaders */
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    /* Hosted runners have neither SteamVR's shader corpus nor a physical GPU. */
+    int warp = argc == 2 && strcmp(argv[1], "--warp") == 0;
+    if (!warp && test_steamvr(argc, argv) != 0) return 1;
+
+    /* D3D11 validation of all 9 compiled patched shaders */
     {
         HMODULE sys_d3d = LoadLibraryA("C:\\Windows\\System32\\d3d11.dll");
         CHECK(sys_d3d != NULL);
@@ -181,7 +189,8 @@ int main(int argc, char **argv) {
         ID3D11Device *dev = NULL;
         ID3D11DeviceContext *ctx = NULL;
         D3D_FEATURE_LEVEL fl;
-        HRESULT hr = pCreate(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+        D3D_DRIVER_TYPE driver = warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE;
+        HRESULT hr = pCreate(NULL, driver, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
         CHECK(SUCCEEDED(hr) && dev != NULL);
         for (int sid = 1; sid <= 9; sid++) {
             const uint8_t *dxbc = NULL;
@@ -189,7 +198,7 @@ int main(int argc, char **argv) {
             CHECK(pt_get_patched_shader_dxbc((pt_pc_shader_id_t)sid, &dxbc, &len, NULL, 0) == 1);
             ID3D11PixelShader *ps = NULL;
             hr = dev->lpVtbl->CreatePixelShader(dev, dxbc, len, NULL, &ps);
-            printf("  [gpu CreatePixelShader] %-34s -> 0x%08lx\n", pt_pc_shader_name((pt_pc_shader_id_t)sid), (unsigned long)hr);
+            printf("  [%s CreatePixelShader] %-34s -> 0x%08lx\n", warp ? "WARP" : "GPU", pt_pc_shader_name((pt_pc_shader_id_t)sid), (unsigned long)hr);
             CHECK(SUCCEEDED(hr) && ps != NULL);
             ps->lpVtbl->Release(ps);
         }
@@ -197,6 +206,7 @@ int main(int argc, char **argv) {
         dev->lpVtbl->Release(dev);
     }
 
-    printf("ALL PC DXBC VERIFY + COMPILE + CORPUS + GPU + FAIL-OPEN TESTS PASSED\n");
+    puts(warp ? "ALL PC SHADER COMPILE + WARP TESTS PASSED" :
+                "ALL PC DXBC VERIFY + COMPILE + CORPUS + GPU + FAIL-OPEN TESTS PASSED");
     return 0;
 }

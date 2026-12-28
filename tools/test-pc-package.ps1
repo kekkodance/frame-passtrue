@@ -16,6 +16,9 @@ function Get-ItemProperty {
 }
 function Invoke-WebRequest {
     param($Uri, $OutFile, [switch]$UseBasicParsing)
+    if ($Uri -notlike 'https://raw.githubusercontent.com/kekkodance/frame-passtrue/builds/*') {
+        throw "Unexpected URL: $Uri"
+    }
     $name = ([uri]$Uri).Segments[-1]
     Copy-Item -LiteralPath (Join-Path $fixture $name) -Destination $OutFile
 }
@@ -35,7 +38,7 @@ try {
     $state = Join-Path $env:LOCALAPPDATA 'frame-passtrue'
     & "$state\uninstall.ps1"
 
-    # Test the same pipeline as the README against a disposable signed release.
+    # Test the same pipeline as the README against a disposable build.
     $fixture = Join-Path $tmp 'fixture'
     New-Item -ItemType Directory -Path $fixture | Out-Null
     $asset = 'frame-passtrue-windows.zip'
@@ -43,21 +46,14 @@ try {
     $hash = (Get-FileHash "$fixture\$asset").Hash.ToLowerInvariant()
     $manifest = "$fixture\SHA256SUMS.txt"
     [IO.File]::WriteAllText($manifest, "# frame-passtrue test`n$hash  $asset`n")
-    $keygen = "$env:ProgramFiles\Git\usr\bin\ssh-keygen.exe"
-    if (!(Test-Path $keygen)) { $keygen = "$env:SystemRoot\System32\OpenSSH\ssh-keygen.exe" }
-    $gen = Start-Process -FilePath $keygen -WorkingDirectory $fixture -Wait -PassThru -NoNewWindow `
-        -ArgumentList '-q -t ed25519 -N "" -f release-signing'
-    if ($gen.ExitCode) { throw 'Test key generation failed' }
-    & $keygen -Y sign -f "$fixture\release-signing" -n frame-passtrue-release $manifest
-    if ($LASTEXITCODE) { throw 'Test signing failed' }
     $bootstrap = Get-Content -LiteralPath "$root\install.ps1" -Raw
     [IO.File]::AppendAllText("$fixture\$asset", 'tampered')
     try { $bootstrap | Invoke-Expression; throw 'Corrupt Windows ZIP accepted' }
     catch { if ($_ -notmatch 'Windows download failed verification') { throw } }
     Copy-Item -LiteralPath "$root\release\$asset" -Destination $fixture -Force
-    [IO.File]::AppendAllText($manifest, 'tampered')
-    try { $bootstrap | Invoke-Expression; throw 'Unsigned manifest change accepted' }
-    catch { if ($_ -notmatch 'Release signature verification failed') { throw } }
+    [IO.File]::AppendAllText($manifest, "$hash  $asset`n")
+    try { $bootstrap | Invoke-Expression; throw 'Duplicate checksum accepted' }
+    catch { if ($_ -notmatch 'Missing or ambiguous Windows checksum') { throw } }
     [IO.File]::WriteAllText($manifest, "# frame-passtrue test`n$hash  $asset`n")
     if (Test-Path "$bin\d3d11.dll") { throw 'Failed verification changed the installation' }
     $bootstrap | Invoke-Expression

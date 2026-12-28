@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frame:
+    name: Steam Frame (ARM64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build ARM64 Vulkan layer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan-dev spirv-tools python3-numpy
+          for script in install.sh frame/*.sh; do sh -n "$script"; done
+          make -C frame
+          file frame/dist/*.so | grep 'ARM aarch64'
+      - name: Validate patched shaders and run pixel tests
+        run: make -C frame test-ci PYTHON=/usr/bin/python3
+      - name: Test Frame installer and uninstaller
+        run: |
+          python3 tools/package.py frame
+          sh tools/test-frame-package.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: frame
+          path: release/frame-passtrue-frame.tar.gz
+          if-no-files-found: error
+
+  pc:
+    name: Windows (x64)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build proxy and test shaders with Direct3D WARP
+        shell: powershell
+        run: .\pc\build.ps1 -CI
+      - name: Test Windows installer and uninstaller
+        shell: powershell
+        run: |
+          python tools/package.py pc
+          if ($LASTEXITCODE) { exit 1 }
+          .\tools\test-pc-package.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pc
+          path: release/frame-passtrue-windows.zip
+          if-no-files-found: error
+
+  builds:
+    name: Update rolling builds
+    needs: [frame, pc]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: rolling-builds
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+      - name: Update both downloads in one commit
+        run: |
+          python3 tools/package.py manifest
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # Keep the binary branch independent of the source tree.
+          export GIT_INDEX_FILE="$RUNNER_TEMP/build-index"
+          git read-tree --empty
+          git add -f release/frame-passtrue-frame.tar.gz release/frame-passtrue-windows.zip release/SHA256SUMS.txt
+          tree=$(git write-tree --prefix=release/)
+          parent=()
+          if git ls-remote --exit-code origin refs/heads/builds; then
+            git fetch --depth=1 origin refs/heads/builds
+            parent=(-p FETCH_HEAD)
+          elif [ "$?" != 2 ]; then
+            exit 1
+          fi
+          # An older run finishing late must not roll back a newer build.
+          head=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "main has advanced; skipping this build."
+            exit 0
+          fi
+          commit=$(git commit-tree "$tree" "${parent[@]}" -m "Build $GITHUB_SHA")
+          git push origin "$commit:refs/heads/builds"
